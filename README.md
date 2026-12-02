@@ -1,3 +1,5 @@
+> **This fork runs on Claude via your local Claude Code subscription login (no API key).** See [docs/CLAUDE_FORK.md](docs/CLAUDE_FORK.md) for Windows run steps, model tiers and what is deferred. The correct upstream is https://github.com/harishkotra/agent-office (the clone URL below pointing at AjStraworern does not exist).
+
 # 🏢 AgentOffice
 
 **Self-growing AI teams in a pixel-art virtual office — powered by local LLMs.**

@@ -1,0 +1,68 @@
+# AgentOffice on Claude (subscription, no API key)
+
+This fork runs every agent through your local **Claude Code CLI** (`claude -p`) on your claude.ai
+subscription login. There is no Ollama, no OpenAI, no API key and no paid API.
+
+## Run on Windows (PowerShell)
+
+Prerequisites: Node.js 22 LTS, and Claude Code installed and logged in.
+
+```powershell
+claude auth login --claudeai
+```
+```powershell
+claude auth status
+```
+`claude auth status` must show `"loggedIn": true` and `"authMethod": "claude.ai"`.
+
+```powershell
+cd agent-office
+npm install
+npm run build
+npm run test:claude
+npm start
+```
+- `npm run test:claude` sends one tiny call per tier and prints the model that actually answered.
+- `npm start` launches the server (ws://localhost:3000) and the UI. Open http://localhost:5173.
+- Stop with Ctrl+C. Data lives in `packages/server/data/office-memory.db` (SQLite).
+
+Using the UI:
+- **Task Board**: enter a task, pick an assignee (or Auto) and a tier (or Auto), then click Assign.
+  Results, tier and model show per task. The footer shows calls, notional cost against the session budget, and calls per model.
+- **Chat**: `@Alice ...` or `@Bob ...` messages that agent directly.
+- WebGL is off by default (Canvas renderer). Add `?webgl=1` to the URL to opt back in.
+
+## Configuration: `config/claude.config.json` (the only place to edit)
+- `models`: tier -> model ID (`opus`, `sonnet`, `haiku`).
+- `agents`: roster with `tier` (used when the agent has no task), `manager` flag, `brief`, desk position.
+- `routing`: `defaultTaskTier`, `summaryTier`, and `taskKeywords` for the auto tier classifier.
+- `limits`: `maxStepsPerAgent`, `maxStepsPerTask`, `maxBudgetUsdPerCall` (passed to `--max-budget-usd`),
+  `sessionBudgetUsd`, `minThinkGapMs`, `concurrency`, `callTimeoutMs`, memory summarisation settings.
+- `AGENT_OFFICE_CONFIG=<path>` points the server at another config file.
+
+## Design decisions
+- **Adapter: headless CLI (`claude -p`)**, not the Agent SDK. Both use the same CLI login. The SDK would
+  add a large package with its own CLI binary and gives nothing this app needs. The CLI path adds no dependency.
+  `--bare` is avoided because it forces API-key auth.
+- Each call: `--tools "" --setting-sources "" --strict-mcp-config --no-session-persistence --disable-slash-commands`,
+  a custom `--system-prompt`, prompt on stdin, `--output-format json` (for the model ID, tokens and cost).
+  The child env is scrubbed of `ANTHROPIC_*` and `CLAUDE*`, so it can never pick up an API key. The CLI runs from
+  `%TEMP%\agent-office-claude`, so project paths stay out of prompts.
+- **Tier routing**: a task uses its explicit tier, else the keyword classifier, else `defaultTaskTier` (sonnet).
+  An agent replying with no task uses its own tier (Bob/manager = opus, Alice = haiku). Memory summaries use haiku.
+  Auto-assign sends opus-tier work to the manager and everything else to the least-busy worker.
+- **Agent loop**: event-driven. An agent thinks only when it has a task or unread messages. The upstream loop
+  called the LLM every 15 s per agent. Hard caps: steps per agent, steps per task (then the task is marked
+  `blocked`), per-call and per-session budget. Hitting a cap pauses the agent; Resume is in the Task Board.
+- **Memory**: every event goes to SQLite. Prompts carry a rolling summary (haiku, max 80 words) and the last 3
+  entries, never the full history. Summaries live in `agent_summaries`.
+- **Delegation**: an agent replies `delegate` -> new task for a teammate (`created_by` recorded). On completion,
+  the result is sent back to the creator's inbox, so a manager can review and close the parent task.
+
+## Deferred (not in this pass)
+- Web search (needed a Tavily API key) and code execution: both tools return "disabled (deferred)".
+- Hiring new agents at runtime (the `hire_agent` flow was removed from the loop).
+- Semantic memory search (embeddings came from Ollama); recall is recency + summary.
+- Viral/chaos/relationship/highlight/recap/layout-editor panels are hidden from the UI. Server code is kept, no LLM use.
+- Streaming responses, per-agent model display in Agent Pulse, Docker files (still reference the old setup),
+  the `packages/cli` scaffold (still defaults to `ollama`), the upstream README body.
