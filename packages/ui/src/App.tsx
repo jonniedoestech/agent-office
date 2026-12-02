@@ -1,5 +1,6 @@
 import React from 'react';
 import { ChatPanel } from './components/ChatPanel';
+import { PanelToolbar } from './components/PanelToolbar';
 import { TaskBoard } from './components/TaskBoard';
 import { AgentEditor } from './components/AgentEditor';
 import { SystemLog } from './components/SystemLog';
@@ -7,6 +8,7 @@ import { AgentPulseBoard } from './components/AgentPulseBoard';
 import { OfficeStatusBanner } from './components/OfficeStatusBanner';
 import { TaskCompletedCard } from './components/TaskCompletedCard';
 import { SettingsPanel } from './components/SettingsPanel';
+import { ConnectionBanner } from './components/ConnectionBanner';
 
 export function App() {
     return (
@@ -16,11 +18,13 @@ export function App() {
                 <p style={{ margin: '4px 0 0', opacity: 0.6, fontSize: '11px' }}>Multi-agent office on Claude (Opus / Sonnet / Haiku)</p>
             </div>
             <ChatPanel />
+            <PanelToolbar />
             <TaskBoard />
             <AgentEditor />
             <SystemLog />
             <AgentPulseBoard />
             <OfficeStatusBanner />
+            <ConnectionBanner />
             <TaskCompletedCard />
             <SettingsPanel />
         </>

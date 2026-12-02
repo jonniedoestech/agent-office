@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { eventBus } from '../events';
+import { FloatingPanel } from './FloatingPanel';
 import { getColyseusRoom } from '../game/Game';
 
 export function ChatPanel() {
@@ -21,6 +22,17 @@ export function ChatPanel() {
         endRef.current?.scrollIntoView({ behavior: 'smooth' });
     }, [messages]);
 
+    useEffect(() => {
+        const onVisibility = (e: Event) => {
+            const { id, closed } = (e as CustomEvent).detail ?? {};
+            if (id === 'office-chat' && closed === false) {
+                requestAnimationFrame(() => endRef.current?.scrollIntoView());
+            }
+        };
+        window.addEventListener('panel-visibility', onVisibility);
+        return () => window.removeEventListener('panel-visibility', onVisibility);
+    }, []);
+
     const send = () => {
         if (!input.trim()) return;
         const room = getColyseusRoom();
@@ -33,9 +45,8 @@ export function ChatPanel() {
     };
 
     return (
-        <div style={{ position: 'absolute', right: 20, bottom: 20, width: 300, height: 400, backgroundColor: 'rgba(0,0,0,0.8)', color: 'white', padding: 16, borderRadius: 8, display: 'flex', flexDirection: 'column' }}>
-            <h3 style={{ margin: '0 0 10px 0' }}>Office Chat</h3>
-            <div style={{ flex: 1, overflowY: 'auto', fontSize: '14px', marginBottom: 10, paddingRight: 4 }}>
+        <FloatingPanel id="office-chat" title="Office Chat" width={300} height={360} defaultDock="right" defaultY={Math.max(20, window.innerHeight - 440)} zIndex={14} closable>
+            <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', fontSize: '14px', marginBottom: 10, paddingRight: 4 }}>
                 {messages.map((m, i) => (
                     <p key={i} style={{ margin: '6px 0', lineHeight: '1.4' }}>
                         <strong style={{ color: m.sender === 'System' ? '#00eeff' : '#aaffaa' }}>{m.sender}:</strong> {m.text}
@@ -51,6 +62,6 @@ export function ChatPanel() {
                 onKeyDown={(e) => e.key === 'Enter' && send()}
                 style={{ width: '100%', padding: '10px', boxSizing: 'border-box', background: '#333', color: 'white', border: '1px solid #444', borderRadius: 4, outline: 'none' }}
             />
-        </div>
+        </FloatingPanel>
     );
 }

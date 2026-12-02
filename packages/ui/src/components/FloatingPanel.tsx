@@ -1,6 +1,30 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 type Position = { x: number; y: number };
+
+const PANEL_EVENT = 'panel-visibility';
+
+export function setPanelClosed(id: string, closed: boolean) {
+    window.dispatchEvent(new CustomEvent(PANEL_EVENT, { detail: { id, closed } }));
+}
+
+export function openPanel(id: string) {
+    setPanelClosed(id, false);
+}
+
+export function isPanelClosed(id: string): boolean {
+    try {
+        const raw = window.localStorage.getItem(`panel:${id}:state`);
+        return raw ? JSON.parse(raw).closed === true : false;
+    } catch {
+        return false;
+    }
+}
+
+function blurIfInside(el: HTMLElement | null) {
+    const active = document.activeElement as HTMLElement | null;
+    if (el && active && el.contains(active)) active.blur();
+}
 
 interface FloatingPanelProps {
     id: string;
@@ -12,6 +36,8 @@ interface FloatingPanelProps {
     zIndex?: number;
     children: React.ReactNode;
     subtitle?: string;
+    closable?: boolean;
+    height?: number;
 }
 
 function clampPosition(pos: Position, width: number): Position {
@@ -33,6 +59,8 @@ export function FloatingPanel({
     defaultMinimized = false,
     zIndex = 14,
     subtitle,
+    closable = false,
+    height,
     children
 }: FloatingPanelProps) {
     const storageKey = useMemo(() => `panel:${id}:state`, [id]);
@@ -68,12 +96,26 @@ export function FloatingPanel({
         return defaultMinimized;
     });
 
+    const [closed, setClosed] = useState<boolean>(() => isPanelClosed(id));
+    const rootRef = useRef<HTMLDivElement>(null);
+
     const [dragOffset, setDragOffset] = useState<{ dx: number; dy: number } | null>(null);
 
     useEffect(() => {
         if (typeof window === 'undefined') return;
-        window.localStorage.setItem(storageKey, JSON.stringify({ ...position, minimized }));
-    }, [position, minimized, storageKey]);
+        window.localStorage.setItem(storageKey, JSON.stringify({ ...position, minimized, closed }));
+    }, [position, minimized, closed, storageKey]);
+
+    useEffect(() => {
+        const onVisibility = (event: Event) => {
+            const detail = (event as CustomEvent<{ id: string; closed: boolean }>).detail;
+            if (!detail || detail.id !== id) return;
+            if (detail.closed) blurIfInside(rootRef.current);
+            setClosed(detail.closed);
+        };
+        window.addEventListener(PANEL_EVENT, onVisibility);
+        return () => window.removeEventListener(PANEL_EVENT, onVisibility);
+    }, [id]);
 
     useEffect(() => {
         if (!dragOffset) return;
@@ -97,8 +139,25 @@ export function FloatingPanel({
         };
     }, [dragOffset, width]);
 
+    const buttonStyle: React.CSSProperties = {
+        border: '1px solid rgba(255,255,255,0.2)',
+        borderRadius: 6,
+        width: 24,
+        height: 22,
+        cursor: 'pointer',
+        color: '#f4f8ff',
+        background: 'rgba(255,255,255,0.08)'
+    };
+
+    const close = () => {
+        blurIfInside(rootRef.current);
+        setPanelClosed(id, true);
+    };
+
+    if (closed) return null;
+
     return (
-        <div style={{
+        <div ref={rootRef} style={{
             position: 'absolute',
             left: position.x,
             top: position.y,
@@ -137,25 +196,24 @@ export function FloatingPanel({
                     <div style={{ fontSize: 12, fontWeight: 700 }}>{title}</div>
                     {subtitle && <div style={{ fontSize: 10, opacity: 0.75 }}>{subtitle}</div>}
                 </div>
-                <button
-                    onClick={() => setMinimized((value) => !value)}
-                    style={{
-                        border: '1px solid rgba(255,255,255,0.2)',
-                        borderRadius: 6,
-                        width: 24,
-                        height: 22,
-                        cursor: 'pointer',
-                        color: '#f4f8ff',
-                        background: 'rgba(255,255,255,0.08)'
-                    }}
-                    title={minimized ? 'Expand panel' : 'Minimize panel'}
-                >
-                    {minimized ? '+' : '-'}
-                </button>
+                <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                        onClick={() => setMinimized((value) => !value)}
+                        style={buttonStyle}
+                        title={minimized ? 'Expand panel' : 'Minimize panel'}
+                    >
+                        {minimized ? '+' : '-'}
+                    </button>
+                    {closable && (
+                        <button onClick={close} style={buttonStyle} title="Close panel">
+                            ✕
+                        </button>
+                    )}
+                </div>
             </div>
 
             {!minimized && (
-                <div style={{ padding: 10 }}>
+                <div style={height ? { padding: 10, height, boxSizing: 'border-box', display: 'flex', flexDirection: 'column' } : { padding: 10 }}>
                     {children}
                 </div>
             )}

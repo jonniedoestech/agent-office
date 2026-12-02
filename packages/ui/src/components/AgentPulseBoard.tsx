@@ -44,6 +44,7 @@ export function AgentPulseBoard() {
             defaultDock="left"
             defaultY={420}
             zIndex={14}
+            closable
         >
             {sortedAgents.length === 0 && (
                 <div style={{ fontSize: 11, color: '#86c6b5' }}>Waiting for live telemetry...</div>
