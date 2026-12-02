@@ -24,6 +24,13 @@ interface RelationshipEdge {
     updatedAt: string;
 }
 
+/** Sentences that echo the agent prompt (rules, step counts, JSON format) must never be spoken. */
+const PROMPT_ECHO = /must complete now|last step|step \d+ of (max )?\d+|\d+\/\d+ steps|reply with one json|json object|small virtual office|\brules?:|system prompt|my instructions|as an ai\b/i;
+export function sanitizeSpeech(text: string): string {
+    const sentences = text.replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s+/);
+    return sentences.filter(x => !PROMPT_ECHO.test(x)).join(' ').trim();
+}
+
 type ActivityKind = 'gossip' | 'tinker' | 'meeting';
 type PauseReason = 'usage_limit' | 'budget' | 'steps' | null;
 interface RoomGroup { kind: ActivityKind; members: string[]; room: RoomId; agenda?: string; chairId?: string; started: boolean; createdAt: number; doneAt?: number }
@@ -211,10 +218,14 @@ export class OfficeRoom extends Room<OfficeState> {
             this.lastPlayerMove = now;
             st.direction = dir as any;
             if (!isWalkable(st.x, st.y)) { const [ux, uy] = nearestWalkable(st.x, st.y); st.x = ux; st.y = uy; return; }
+            if (![[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) => isWalkable(st.x + dx, st.y + dy))) { this.resetPlayer('was boxed in'); return; }
             const nx = st.x + delta[dir][0], ny = st.y + delta[dir][1];
             if (!isWalkable(nx, ny)) return; // shared walkability check: walls/furniture block, doors don't
             st.x = nx; st.y = ny;
         });
+
+        // Home key: put Jon back at the entrance (recovery if he is ever stuck).
+        this.onMessage('player-reset', () => this.resetPlayer('Home key'));
 
         // Resume after the step/budget caps paused the office.
         this.onMessage('reset-budget', () => this.resetBudget());
@@ -359,6 +370,29 @@ export class OfficeRoom extends Room<OfficeState> {
             id: s.id, name: s.name, role: s.role, tier: s.tier, brief: s.brief,
             reportsTo: s.reportsTo || null, head: !!s.head, manager: !!s.manager, webSearch: !!s.webSearch,
         }));
+    }
+
+    private resetPlayer(why: string) {
+        const st = this.playerId ? this.state.agents.get(this.playerId) : undefined;
+        if (!st) return;
+        const [x, y] = nearestWalkable(OFFICE_LAYOUT.playerSpawn[0], OFFICE_LAYOUT.playerSpawn[1]);
+        st.x = x; st.y = y; st.direction = 'down';
+        console.log(`[Player] Jon reset to the entrance (${why})`);
+    }
+
+    /** What a character says out loud (speech bubble). Never the private "thought" or any prompt text. */
+    private speechFor(d: Decision, task?: TaskRow): string {
+        switch (d.action) {
+            case 'talk': return sanitizeSpeech(d.message || '');
+            case 'delegate': {
+                if (!d.task) return '';
+                const who = this.agentSpecs.get(this.findAgentIdByName(d.task.assignee) || '')?.name || d.task.assignee;
+                return `${who}, could you take: ${d.task.title}?`;
+            }
+            case 'complete': return task ? `Done: ${task.title}` : sanitizeSpeech(d.message || '');
+            case 'meeting': return `Meeting time: ${sanitizeSpeech(d.message || '') || 'quick sync'}`;
+            default: return '';
+        }
     }
 
     private spawnPlayer() {
@@ -547,7 +581,8 @@ export class OfficeRoom extends Room<OfficeState> {
             return;
         }
         this.meetingActive = true;
-        this.createGroup('meeting', unique, 'meeting', `📅 heading to meeting: ${agenda}`, agenda, chairId);
+        this.createGroup('meeting', unique, 'meeting', '📅 heading to meeting', agenda, chairId);
+        this.setActivity(chairId, `📅 ${agenda}`);
         const chair = this.agentSpecs.get(chairId)!.name;
         this.broadcast('chat', { sender: chair, text: `📅 Called a meeting: "${agenda}" with ${unique.filter(i => i !== chairId).map(i => this.agentSpecs.get(i)!.name).join(', ')}` });
     }
@@ -615,7 +650,7 @@ export class OfficeRoom extends Room<OfficeState> {
                 }
             } else if (g.kind === 'meeting') {
                 const chairId = g.chairId!;
-                present.forEach(id => this.setActivity(id, `📅 in meeting: ${g.agenda}`));
+                present.forEach(id => this.setActivity(id, id === chairId ? `📅 chairing: ${g.agenda}` : '📅 in meeting'));
                 const chairTask = this.taskQueues.get(chairId)?.[0];
                 const taskTitle = chairTask ? this.taskTitles.get(chairTask) : undefined;
                 const text = await this.roomCall(name(chairId), 'meeting', R.meetingTier,
@@ -843,7 +878,7 @@ export class OfficeRoom extends Room<OfficeState> {
 
         const recent = await this.memoryStore.loadRecentMemories(id, L.keepRecentMemories);
         const teammates = [...this.agentSpecs.values()].filter(s => s.id !== id).map(s => ({ name: s.name, role: s.role, distance: 0 }));
-        if (st) { st.model = model; st.thought = `thinking on ${tier}...`; }
+        if (st) { st.model = model; st.action = 'think'; } // 💭 emote while thinking; no text bubble
 
         const decision = await agent.think({
             time: this.state.officeTime,
@@ -883,7 +918,8 @@ export class OfficeRoom extends Room<OfficeState> {
             this.broadcast('chat', { sender: 'System', text: `⚠️ ${spec.name}: ${decision.error.slice(0, 160)}` });
         } else {
             if (st) {
-                st.thought = decision.thought;
+                st.thought = this.speechFor(decision, task); // bubble text = spoken words only
+                console.log(`[Think] ${spec.name}: ${decision.thought}`); // private reasoning stays in the server log
                 st.action = decision.action === 'complete' ? 'work' : decision.action === 'delegate' || decision.action === 'meeting' ? 'talk' : decision.action;
             }
             await this.applyDecision(id, decision, task);
@@ -900,6 +936,7 @@ export class OfficeRoom extends Room<OfficeState> {
 
     private async applyDecision(id: string, d: Decision, task?: TaskRow) {
         const spec = this.agentSpecs.get(id)!;
+        if (d.action === 'talk' || d.action === 'meeting') d.message = sanitizeSpeech(d.message || '');
         if (d.action === 'talk' && d.message) {
             const targetId = this.findAgentIdByName(d.target);
             const to = targetId ? this.agentSpecs.get(targetId)!.name : (d.target || 'everyone');
@@ -924,8 +961,8 @@ export class OfficeRoom extends Room<OfficeState> {
             const result = (web + String(d.message || d.thought || '')).slice(0, this.cfg.limits.maxResultChars);
             if (task) {
                 await this.finishTask(id, task.id, task.title, task.created_by, 'completed', result, d.meta?.model || task.model || '');
-            } else if (result) {
-                this.broadcast('chat', { sender: spec.name, text: `💬 ${result}` });
+            } else if (sanitizeSpeech(result)) {
+                this.broadcast('chat', { sender: spec.name, text: `💬 ${sanitizeSpeech(result)}` });
                 await this.remember(id, `Replied: ${result}`, 'conversation', 0.6);
             }
         } else if (d.action === 'meeting') {
