@@ -1,6 +1,6 @@
 import { Room, Client } from 'colyseus';
 import { OfficeState, AgentState } from '../schema/OfficeState';
-import { Agent, Office, OfficeConfig, Decision, MemoryEntry, OFFICE_LAYOUT, Tile, RoomId, isWalkable, nearestWalkable, findPath, getRoom, BedSlot, BUNK_SLOTS, MANAGER_BED, setBunkCount } from '@agent-office/core';
+import { Agent, Office, OfficeConfig, Decision, MemoryEntry, OFFICE_LAYOUT, Tile, RoomId, isWalkable, nearestWalkable, findPath, getRoom, BedSlot, BUNK_SLOTS, MANAGER_BED, setBunkCount, OFFICE_PROTOCOL } from '@agent-office/core';
 import { ClaudeCliAdapter } from '@agent-office/adapters';
 import { loadConfig, classifyTaskTier, isTier, AgentSpec, Tier, HIGHEST_TIER } from '../config';
 import { TaskRow, AgentProfile } from '../memory/MemoryStore';
@@ -77,6 +77,9 @@ export class OfficeRoom extends Room<OfficeState> {
     /** Output settings (SQLite 'settings'): where task folders go and whether to open results automatically. */
     private outputSettings = { outputRoot: '', autoOpen: true };
     private lastOpenAt = 0;
+    /** Set when the roster could not be loaded or an agent could not be started; shown in the UI banner. */
+    private rosterError = '';
+    private readonly startedAt = new Date().toISOString();
     private paths: Map<string, { goal: string; steps: Tile[] }> = new Map();
     private stuckTicks: Map<string, number> = new Map();
     private talkTargets: Map<string, { id: string; until: number }> = new Map();
@@ -150,9 +153,7 @@ export class OfficeRoom extends Room<OfficeState> {
         console.log(`[Claude] Config: ${this.cfg.path}`);
         console.log(`[Claude] Tiers: ${Object.entries(this.cfg.models).map(([t, m]) => `${t}=${m}`).join(', ')}`);
         // Roster: config agents seed SQLite (agent_profiles) once; after that the UI edits the DB.
-        await this.memoryStore.seedAgents(this.cfg.agents);
-        for (const profile of await this.memoryStore.listAgents()) this.agentSpecs.set(profile.id, this.toSpec(profile));
-        for (const spec of [...this.agentSpecs.values()]) await this.spawnAgent(spec);
+        await this.loadRoster();
         this.refreshPrompts();
         this.refreshBeds();
         this.spawnPlayer();
@@ -177,6 +178,12 @@ export class OfficeRoom extends Room<OfficeState> {
         this.currentLayout = Array.isArray(savedLayout) ? savedLayout : [];
 
         // ─── MESSAGE HANDLERS ───
+
+        // Unknown message types are ignored. (Colyseus would otherwise disconnect the client, which is what made a newer
+        // UI talking to an older server show an empty, frozen office.)
+        this.onMessage('*', (client, type) => {
+            console.warn(`[Server] Ignored unknown message "${String(type)}" from ${client.sessionId} (UI newer than this server? Restart it.)`);
+        });
 
         this.onMessage('command', (client, message) => {
             console.log(`Command from ${client.sessionId}:`, message);
@@ -280,7 +287,8 @@ export class OfficeRoom extends Room<OfficeState> {
             client.send('tasks-sync', await this.memoryStore.getTasks());
             client.send('agents-sync', this.rosterPayload());
             client.send('usage-update', this.usagePayload());
-        client.send('office-status', this.statusPayload());
+            client.send('office-status', this.statusPayload());
+            client.send('server-info', this.serverInfo());
         });
 
         // Create or edit an agent from the UI: { id?, name, role, brief, tier, reportsTo? }
@@ -346,6 +354,43 @@ export class OfficeRoom extends Room<OfficeState> {
     }
 
     // ─── ROSTER (agents editable from the UI, persisted in agent_profiles) ───
+
+    private serverInfo() {
+        return { protocol: OFFICE_PROTOCOL, startedAt: this.startedAt };
+    }
+
+    /**
+     * Seed (config agents missing from the DB are re-added by id), load and spawn the roster. Never fails silently:
+     * an empty roster is re-seeded once, and anything that still goes wrong is logged and shown in the UI banner.
+     */
+    private async loadRoster() {
+        const problems: string[] = [];
+        try {
+            await this.memoryStore.seedAgents(this.cfg.agents);
+            let profiles = await this.memoryStore.listAgents();
+            if (!profiles.length && this.cfg.agents.length) {
+                console.error('[Roster] agent_profiles is empty after seeding; seeding again from config');
+                await this.memoryStore.seedAgents(this.cfg.agents);
+                profiles = await this.memoryStore.listAgents();
+            }
+            if (!profiles.length) problems.push('No agents found in the database or in config/claude.config.json.');
+            for (const profile of profiles) this.agentSpecs.set(profile.id, this.toSpec(profile));
+        } catch (e: any) {
+            problems.push(`Could not read the agent roster: ${e?.message || e}`);
+        }
+        for (const spec of [...this.agentSpecs.values()]) {
+            try {
+                await this.spawnAgent(spec);
+            } catch (e: any) {
+                problems.push(`Could not start ${spec.name}: ${e?.message || e}`);
+                this.agentSpecs.delete(spec.id);
+            }
+        }
+        if (this.agentSpecs.size && ![...this.agentSpecs.values()].some(s => s.head)) console.warn('[Roster] No head of office in the roster.');
+        this.rosterError = problems.join(' ');
+        if (problems.length) console.error(`[Roster] ${this.rosterError}`);
+        console.log(`[Roster] ${this.agentSpecs.size} agent(s) loaded: ${[...this.agentSpecs.values()].map(s => s.name).join(', ')}`);
+    }
 
     private toSpec(p: AgentProfile): AgentSpec {
         const tier: Tier = p.head ? HIGHEST_TIER : isTier(p.tier) ? p.tier : 'haiku';
@@ -894,7 +939,7 @@ export class OfficeRoom extends Room<OfficeState> {
     // ─── PAUSE / RESUME (budget, steps, Claude usage limit) ───
 
     private statusPayload() {
-        return { paused: this.paused, reason: this.pauseInfo.reason, message: this.pauseInfo.message, resetAt: this.pauseInfo.resetAt, simulated: !!this.pauseInfo.simulated, sleeping: this.officeAsleep };
+        return { paused: this.paused, reason: this.pauseInfo.reason, message: this.pauseInfo.message, resetAt: this.pauseInfo.resetAt, simulated: !!this.pauseInfo.simulated, sleeping: this.officeAsleep, rosterError: this.rosterError || null };
     }
 
     private setPaused(reason: PauseReason, message: string, resetAt: string | null = null) {
@@ -1785,6 +1830,7 @@ export class OfficeRoom extends Room<OfficeState> {
         client.send('agents-sync', this.rosterPayload());
         client.send('usage-update', this.usagePayload());
         client.send('office-status', this.statusPayload());
+        client.send('server-info', this.serverInfo());
         client.send('relationship-update', this.buildRelationshipPayload());
         client.send('layout-sync', { name: 'default', layout: this.currentLayout });
     }
