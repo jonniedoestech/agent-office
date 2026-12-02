@@ -417,7 +417,10 @@ export class OfficeScene extends Phaser.Scene {
                     }).setOrigin(0.5, 0);
                     activityLabel.setVisible(false);
 
-                    container.add([focusRing, sprite, blanket, zzz, speech, emoteBubble, label, activityLabel]);
+                    // Manager waiting for the user's answers (clarification gate): a bobbing ❓ above the head.
+                    const askBadge = this.add.text(0, -27, '❓', { fontSize: '10px', resolution: TEXT_RES }).setOrigin(0.5, 1).setVisible(false);
+                    this.tweens.add({ targets: askBadge, y: -30, duration: 600, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+                    container.add([focusRing, sprite, blanket, zzz, askBadge, speech, emoteBubble, label, activityLabel]);
                     container.setSize(24, 40);
                     container.setDepth(DEPTH_CHAR);
                     container.setInteractive();
@@ -508,6 +511,7 @@ export class OfficeScene extends Phaser.Scene {
                         if (act !== lastActivity) { lastActivity = act; activityLabel.setText(clip(act, 24)); }
                         activityLabel.setVisible(!!act && agent.status !== 'SLEEPING'); // sleepers show Zzz instead (beds sit close together)
 
+                        askBadge.setVisible(agent.status === 'AWAITING_CLARIFICATION');
                         // Sleep pose: lying in the bed (getting in or out is a placement, not a walking step).
                         const asleep = agent.status === 'SLEEPING';
                         if (asleep !== view.sleeping) this.setSleeping(view, asleep, agent.x, agent.y);

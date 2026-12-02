@@ -7,7 +7,7 @@ export interface Perception {
     time: string;
     location: string;
     nearbyAgents: { name: string; role: string; distance: number }[];
-    currentTask: { id: number; title: string; createdBy?: string | null; step: number; maxSteps: number } | null;
+    currentTask: { id: number; title: string; createdBy?: string | null; step: number; maxSteps: number; brief?: string } | null;
     recentMessages: ConversationMessage[];
     memories: string[];
     /** Rolling summary of older memories (persisted in SQLite). */
@@ -157,6 +157,7 @@ Rules: use talk only when a message needs an answer or you need information; ple
         if (perception.currentTask) {
             const t = perception.currentTask;
             parts.push(`Your task #${t.id}: ${t.title}${t.createdBy ? ` (from ${t.createdBy})` : ''}. ${t.step >= t.maxSteps ? 'Final step for this task: finish it with complete.' : `Step ${t.step} of ${t.maxSteps}.`}`);
+            if (t.brief) parts.push(`Task Brief (agreed with the requester):\n${t.brief}`);
         } else {
             parts.push('No task assigned.');
         }

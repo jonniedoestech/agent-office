@@ -6,7 +6,7 @@ export interface TaskRow {
     id: number;
     title: string;
     assigned_to: string | null;
-    status: 'pending' | 'in_progress' | 'paused' | 'completed' | 'blocked';
+    status: 'pending' | 'in_progress' | 'paused' | 'completed' | 'blocked' | 'clarifying' | 'awaiting_clarification';
     tier: string | null;
     model: string | null;
     result: string | null;
@@ -14,7 +14,22 @@ export interface TaskRow {
     steps: number;
     created_at: string;
     completed_at: string | null;
+    /** JSON TaskBrief (goal, constraints, expected output files, target folder). */
+    brief: string | null;
+    /** JSON clarification-gate state: { questions, draft, requestedAgent, requestedTier, pendingCheck }. */
+    clarify: string | null;
+    /** Root task this one was delegated from (children share the root's brief and output folder). */
+    parent_id: number | null;
+    /** Absolute output folder for a root task, and the output root it was created under. */
+    output_dir: string | null;
+    output_root: string | null;
+    /** JSON list of files written for this task. */
+    files: string | null;
 }
+
+/** Columns updateTask may write (whitelist: never interpolate caller-supplied column names). */
+const TASK_UPDATABLE = ['title', 'assigned_to', 'status', 'tier', 'brief', 'clarify', 'parent_id', 'output_dir', 'output_root', 'files', 'result'] as const;
+export type TaskUpdate = Partial<Pick<TaskRow, typeof TASK_UPDATABLE[number]>>;
 
 export interface AgentProfile {
     id: string;
@@ -99,7 +114,8 @@ export class MemoryStore {
         `);
 
         // Migrations for databases created by the upstream version.
-        for (const col of ['tier TEXT', 'model TEXT', 'result TEXT', 'created_by TEXT', 'steps INTEGER NOT NULL DEFAULT 0']) {
+        for (const col of ['tier TEXT', 'model TEXT', 'result TEXT', 'created_by TEXT', 'steps INTEGER NOT NULL DEFAULT 0',
+            'brief TEXT', 'clarify TEXT', 'parent_id INTEGER', 'output_dir TEXT', 'output_root TEXT', 'files TEXT']) {
             try { await this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch { /* exists */ }
         }
         try { await this.db.exec('ALTER TABLE memories ADD COLUMN embedding TEXT'); } catch { /* exists */ }
@@ -151,13 +167,27 @@ export class MemoryStore {
 
     // --- Tasks ---
 
-    async createTask(title: string, assignedTo: string | null, tier: string, createdBy: string | null): Promise<number> {
+    async createTask(title: string, assignedTo: string | null, tier: string, createdBy: string | null,
+        extra: { status?: TaskRow['status']; brief?: string | null; clarify?: string | null; parentId?: number | null } = {}): Promise<number> {
         if (!this.db) return -1;
         const result = await this.db.run(
-            "INSERT INTO tasks (title, assigned_to, status, tier, created_by) VALUES (?, ?, 'in_progress', ?, ?)",
-            [title, assignedTo, tier, createdBy]
+            'INSERT INTO tasks (title, assigned_to, status, tier, created_by, brief, clarify, parent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [title, assignedTo, extra.status || 'in_progress', tier, createdBy, extra.brief ?? null, extra.clarify ?? null, extra.parentId ?? null]
         );
         return result.lastID || -1;
+    }
+
+    async updateTask(id: number, fields: TaskUpdate): Promise<void> {
+        if (!this.db) return;
+        const cols = (Object.keys(fields) as Array<keyof TaskUpdate>).filter(k => (TASK_UPDATABLE as readonly string[]).includes(k));
+        if (!cols.length) return;
+        await this.db.run(`UPDATE tasks SET ${cols.map(c => `${c} = ?`).join(', ')} WHERE id = ?`, [...cols.map(c => (fields as any)[c] ?? null), id]);
+    }
+
+    /** Requests still at the clarification gate (checked or waiting for the user's answers). */
+    async getClarifyingTasks(): Promise<TaskRow[]> {
+        if (!this.db) return [];
+        return this.db.all("SELECT * FROM tasks WHERE status IN ('clarifying','awaiting_clarification') ORDER BY id ASC");
     }
 
     async getTask(id: number): Promise<TaskRow | undefined> {

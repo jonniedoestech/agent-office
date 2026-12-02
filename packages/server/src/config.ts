@@ -58,6 +58,8 @@ export interface ClaudeConfig {
     routing: {
         defaultTaskTier: Tier;
         summaryTier: Tier;
+        /** Tier for the manager's clarification check (cheapest that does it reliably). Default haiku. */
+        clarifyTier?: Tier;
         taskKeywords: Partial<Record<Tier, string[]>>;
     };
     limits: {

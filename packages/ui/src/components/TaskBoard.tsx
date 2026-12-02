@@ -9,6 +9,54 @@ interface TaskItem {
     tier: string;
     model: string;
     result: string;
+    questions?: ClarifyQuestion[];
+}
+
+interface ClarifyQuestion { q: string; default: string }
+
+const parseQuestions = (clarify: unknown): ClarifyQuestion[] | undefined => {
+    try { const q = JSON.parse(String(clarify || '{}')).questions; return Array.isArray(q) && q.length ? q : undefined; } catch { return undefined; }
+};
+
+/** The Manager's questions for one request: one field per question (empty = use the default). */
+function ClarifyCard({ task }: { task: TaskItem }) {
+    const [answers, setAnswers] = useState<string[]>(() => (task.questions || []).map(() => ''));
+    const [sent, setSent] = useState(false);
+    const send = (skip: boolean) => {
+        const room = getColyseusRoom();
+        if (!room || sent) return;
+        room.send('clarify-answer', { taskId: task.id, answers: skip ? [] : answers, skip });
+        setSent(true);
+    };
+    const field: React.CSSProperties = {
+        width: '100%', boxSizing: 'border-box', padding: '5px 7px', borderRadius: 5, border: '1px solid #555',
+        backgroundColor: '#11122b', color: 'white', fontSize: '11px', marginTop: 2
+    };
+    return (
+        <div style={{ marginTop: 6, padding: 8, borderRadius: 6, backgroundColor: 'rgba(253,203,110,0.08)', border: '1px solid rgba(253,203,110,0.45)' }}>
+            <div style={{ fontSize: '11px', color: '#fdcb6e', fontWeight: 'bold', marginBottom: 4 }}>❓ Mr Lee needs a few details</div>
+            {(task.questions || []).map((q, i) => (
+                <label key={i} style={{ display: 'block', fontSize: '11px', color: '#ddd', marginBottom: 6 }}>
+                    {i + 1}. {q.q}
+                    <input
+                        type="text" value={answers[i] || ''} disabled={sent} placeholder={`Default: ${q.default}`}
+                        onChange={e => setAnswers(a => a.map((v, j) => (j === i ? e.target.value : v)))}
+                        onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); send(false); } }}
+                        style={field}
+                    />
+                </label>
+            ))}
+            <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                <button type="button" disabled={sent} onClick={() => send(false)} style={{
+                    flex: 1, padding: '5px 8px', borderRadius: 5, border: 'none', backgroundColor: '#6c5ce7', color: 'white', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer'
+                }}>Send answers</button>
+                <button type="button" disabled={sent} onClick={() => send(true)} title="Use every default and start now" style={{
+                    flex: 1, padding: '5px 8px', borderRadius: 5, border: '1px solid #fdcb6e', backgroundColor: 'transparent', color: '#fdcb6e', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer'
+                }}>Proceed with Defaults</button>
+            </div>
+            {sent && <div style={{ fontSize: '10px', color: '#aaa', marginTop: 4 }}>Sent. Compiling the brief...</div>}
+        </div>
+    );
 }
 
 interface RosterEntry { id: string; name: string; role: string; tier: string; }
@@ -54,7 +102,8 @@ export function TaskBoard() {
                                 assigned_to: data.agentId ?? t.assigned_to,
                                 tier: data.tier ?? t.tier,
                                 model: data.model ?? t.model,
-                                result: data.result ?? t.result
+                                result: data.result ?? t.result,
+                                questions: data.questions ?? (data.status === 'awaiting_clarification' ? t.questions : undefined)
                             } : t);
                         }
                         return [...prev, {
@@ -64,7 +113,8 @@ export function TaskBoard() {
                             status: data.status,
                             tier: data.tier || '',
                             model: data.model || '',
-                            result: data.result || ''
+                            result: data.result || '',
+                            questions: data.questions
                         }];
                     });
                 });
@@ -76,7 +126,8 @@ export function TaskBoard() {
                         status: t.status,
                         tier: t.tier || '',
                         model: t.model || '',
-                        result: t.result || ''
+                        result: t.result || '',
+                        questions: t.status === 'awaiting_clarification' ? parseQuestions(t.clarify) : undefined
                     })));
                 });
                 room.onMessage('agents-sync', (agents: RosterEntry[]) => {
@@ -115,6 +166,7 @@ export function TaskBoard() {
         if (s === 'in_progress') return '#fdcb6e';
         if (s === 'blocked') return '#e17055';
         if (s === 'paused') return '#74b9ff';
+        if (s === 'clarifying' || s === 'awaiting_clarification') return '#fdcb6e';
         return '#dfe6e9';
     };
 
@@ -123,6 +175,8 @@ export function TaskBoard() {
         if (s === 'in_progress') return '🔄';
         if (s === 'blocked') return '⛔';
         if (s === 'paused') return '⏸️';
+        if (s === 'clarifying') return '🤔';
+        if (s === 'awaiting_clarification') return '❓';
         return '⏳';
     };
 
@@ -200,7 +254,8 @@ export function TaskBoard() {
                         No tasks yet. Type above to assign work to agents!
                     </p>
                 )}
-                {tasks.map(task => {
+                {/* Requests waiting for your answers stay at the top so the questions are always in view. */}
+                {[...tasks].sort((a, b) => Number(b.status === 'awaiting_clarification') - Number(a.status === 'awaiting_clarification')).map(task => {
                     const badge = shortModel(task.model) || task.tier;
                     const isOpen = !!expanded[task.id];
                     const hasResult = task.status === 'completed' && !!task.result;
@@ -234,6 +289,7 @@ export function TaskBoard() {
                                     </button>
                                 )}
                             </div>
+                            {task.status === 'awaiting_clarification' && task.questions && <ClarifyCard key={`c${task.id}`} task={task} />}
                             {hasResult && isOpen && (
                                 <div style={{
                                     marginTop: 4, padding: 6, borderRadius: 4,

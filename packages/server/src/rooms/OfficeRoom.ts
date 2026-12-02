@@ -5,6 +5,7 @@ import { ClaudeCliAdapter } from '@agent-office/adapters';
 import { loadConfig, classifyTaskTier, isTier, AgentSpec, Tier, HIGHEST_TIER } from '../config';
 import { TaskRow, AgentProfile } from '../memory/MemoryStore';
 import { ToolExecutor } from '../tools/ToolExecutor';
+import { TaskBrief, renderBrief, sanitizeFileName, taskFolderName } from '../outputs';
 import { MemoryStore } from '../memory/MemoryStore';
 
 interface HighlightEvent {
@@ -68,6 +69,9 @@ export class OfficeRoom extends Room<OfficeState> {
     private beds: Map<string, BedSlot> = new Map();
     private sleepPhase: Map<string, SleepPhase> = new Map();
     private officeAsleep = false;
+    /** Task ids waiting at the clarification gate for the user's answers. */
+    private awaitingAnswers: Set<number> = new Set();
+    private gateRunning: Set<number> = new Set();
     private paths: Map<string, { goal: string; steps: Tile[] }> = new Map();
     private stuckTicks: Map<string, number> = new Map();
     private talkTargets: Map<string, { id: string; until: number }> = new Map();
@@ -152,6 +156,14 @@ export class OfficeRoom extends Room<OfficeState> {
             if (t.assigned_to && this.coreAgents.has(t.assigned_to)) this.enqueueTask(t.assigned_to, t.id, t.title);
         }
 
+        // Requests that were at the clarification gate when the server stopped.
+        for (const t of await this.memoryStore.getClarifyingTasks()) {
+            if (t.status === 'awaiting_clarification') this.awaitingAnswers.add(t.id);
+            else void this.runGate(t.id);
+        }
+        const headId = this.headId();
+        if (headId) this.refreshStatus(headId);
+
         this.rebuildRelationshipGraph();
         const savedLayout = await this.memoryStore.loadLayout('default');
         this.currentLayout = Array.isArray(savedLayout) ? savedLayout : [];
@@ -191,13 +203,29 @@ export class OfficeRoom extends Room<OfficeState> {
         });
 
         // UI-driven task assignment: { title, agentId?, tier? }
+        // Requests to the Manager (or Auto-assign) pass the clarification gate first; a task given straight to a
+        // named worker skips it (you already decided who does what).
         this.onMessage('assign-task', async (client, message) => {
             const title = String(message?.title || '').trim().slice(0, 300);
             if (!title) return;
-            const tier = classifyTaskTier(this.cfg, title, message?.tier);
-            const targetId = message?.agentId && this.coreAgents.has(message.agentId) ? String(message.agentId) : this.autoAssignAgent(tier);
-            console.log(`[TaskBoard] "${title}" -> ${targetId} (tier ${tier})`);
-            await this.createAndAssignTask(title, targetId, tier, null);
+            const requestedAgent = message?.agentId && this.coreAgents.has(message.agentId) ? String(message.agentId) : null;
+            const requestedTier = isTier(message?.tier) ? message.tier : null;
+            const head = this.headId();
+            if (!requestedAgent || requestedAgent === head) {
+                await this.openClarification(title, requestedAgent, requestedTier);
+                return;
+            }
+            const tier = classifyTaskTier(this.cfg, title, requestedTier);
+            console.log(`[TaskBoard] "${title}" -> ${requestedAgent} (tier ${tier}, direct: no clarification gate)`);
+            await this.createAndAssignTask(title, requestedAgent, tier, null, { brief: this.basicBrief(title) });
+        });
+
+        // Clarification answers from the Task Board: { taskId, answers?: string[], skip?: boolean }
+        this.onMessage('clarify-answer', async (_client, message) => {
+            const taskId = Number(message?.taskId);
+            if (!Number.isInteger(taskId) || !this.awaitingAnswers.has(taskId)) return;
+            const answers: string[] = message?.skip ? [] : (Array.isArray(message?.answers) ? message.answers : []).slice(0, 4).map((a: unknown) => String(a ?? '').replace(/\s+/g, ' ').trim().slice(0, 300));
+            await this.answerClarification(taskId, answers, !!message?.skip);
         });
 
         // UI panels subscribe after join; resend roster, tasks and usage on request.
@@ -537,8 +565,8 @@ export class OfficeRoom extends Room<OfficeState> {
         st.status = phase !== 'ACTIVE' ? phase : this.awaitingClarification(id) ? 'AWAITING_CLARIFICATION' : 'ACTIVE';
     }
 
-    /** Hook for the clarification gate (Feature 4); false until a request is waiting on the user. */
-    private awaitingClarification(_id: string): boolean { return false; }
+    /** The Manager is AWAITING_CLARIFICATION while any request waits for the user's answers. */
+    private awaitingClarification(id: string): boolean { return id === this.headId() && this.awaitingAnswers.size > 0; }
 
     /** Arrived beside the bed: get in (the character now occupies the bed tile until woken). */
     private lieDown(id: string, st: AgentState) {
@@ -581,6 +609,7 @@ export class OfficeRoom extends Room<OfficeState> {
             this.setPhase(id, 'WAKING');
         }
         void this.markOpenTasks('in_progress');
+        void this.runPendingGates();
     }
 
     /** Queued and in-flight tasks are kept (queues untouched); their visible status follows the pause. */
@@ -899,6 +928,135 @@ export class OfficeRoom extends Room<OfficeState> {
         this.clearPause('Budget and step counters reset. Agents resumed.');
     }
 
+    // ─── CLARIFICATION GATE (before any worker is assigned) ───
+
+    private headId(): string | undefined {
+        const specs = [...this.agentSpecs.values()];
+        return (specs.find(s => s.head) || specs.find(s => s.manager))?.id;
+    }
+
+    private basicBrief(title: string): TaskBrief {
+        return { goal: title, constraints: [], outputFiles: [] };
+    }
+
+    /** Record the request at the gate (visible on the Task Board) and run the check unless the office is paused. */
+    private async openClarification(title: string, requestedAgent: string | null, requestedTier: Tier | null) {
+        const head = this.headId();
+        const clarify = { questions: [], draft: null, requestedAgent, requestedTier, pendingCheck: true };
+        const id = await this.memoryStore.createTask(title, head || null, requestedTier || this.cfg.routing.defaultTaskTier, null,
+            { status: 'clarifying', clarify: JSON.stringify(clarify) });
+        this.broadcast('task-update', { id, agentId: head, agentName: head ? this.agentSpecs.get(head)?.name : '', task: title, status: 'clarifying' });
+        if (this.paused) {
+            this.broadcast('chat', { sender: 'System', text: `📝 #${id} "${title}" saved. The Manager will review it when the office resumes.` });
+            return;
+        }
+        await this.runGate(id);
+    }
+
+    private async runPendingGates() {
+        for (const t of await this.memoryStore.getClarifyingTasks()) if (t.status === 'clarifying') await this.runGate(t.id);
+    }
+
+    /**
+     * One cheap call (clarifyTier, default haiku): is the request specific enough? Either ask 2-4 questions with
+     * defaults, or produce the brief and dispatch. Errors never block the user: the task goes ahead with a basic brief.
+     */
+    private async runGate(taskId: number) {
+        if (this.gateRunning.has(taskId) || this.paused) return;
+        const task = await this.memoryStore.getTask(taskId);
+        if (!task || task.status !== 'clarifying') return;
+        this.gateRunning.add(taskId);
+        const head = this.headId();
+        const headSt = head ? this.state.agents.get(head) : undefined;
+        if (headSt) { headSt.action = 'think'; this.setActivity(head!, `🤔 reviewing #${taskId}`); }
+        const tier: Tier = this.cfg.routing.clarifyTier || 'haiku';
+        const state = JSON.parse(task.clarify || '{}');
+        try {
+            const res = await this.adapter.complete({
+                model: this.cfg.models[tier],
+                maxBudgetUsd: 0.05,
+                messages: [
+                    { role: 'system', content: 'You are the clarification gate for an office manager. Decide if a task request is specific enough to produce high-quality output. Check: objective, deliverable/format, scope, constraints, and local input files only if the request mentions them. Reply with ONE JSON object only, no prose.' },
+                    { role: 'user', content: `Request: "${task.title}"\nReply exactly: {"clear":true|false,"questions":[{"q":"<=15 words","default":"<=12 words"}],"brief":{"goal":"<=25 words","format":"e.g. Markdown report","outputFiles":["name.ext"],"constraints":["<=12 words"]}}\nRules: clear=true unless a missing detail would likely change the deliverable. If not clear, ask 2-4 high-impact questions, each with a sensible default. outputFiles: 1-3 short file names (.md .txt .csv .json .html .svg). Fill the brief assuming the defaults.` },
+                ],
+            });
+            this.recordUsage(head ? this.agentSpecs.get(head)!.name : 'Manager', `clarify#${taskId}`, tier, { model: res.model || this.cfg.models[tier], costUsd: res.costUsd || 0, inTok: res.usage.prompt, outTok: res.usage.completion });
+            this.broadcastUsage();
+            let parsed: any = {};
+            try { parsed = JSON.parse((res.content.match(/\{[\s\S]*\}/) || ['{}'])[0]); } catch { /* treat as clear */ }
+            const draft = this.cleanBrief(parsed.brief, task.title);
+            const questions = (Array.isArray(parsed.questions) ? parsed.questions : [])
+                .map((q: any) => ({ q: String(q?.q || '').trim().slice(0, 160), default: String(q?.default || '').trim().slice(0, 120) || 'Your call' }))
+                .filter((q: { q: string }) => q.q).slice(0, 4);
+            if (parsed.clear === false && questions.length > 0) {
+                await this.memoryStore.updateTask(taskId, { status: 'awaiting_clarification', clarify: JSON.stringify({ ...state, pendingCheck: false, questions, draft }) });
+                this.awaitingAnswers.add(taskId);
+                if (head) {
+                    this.refreshStatus(head);
+                    this.setActivity(head, `❓ needs your input on #${taskId}`);
+                    if (headSt) { headSt.thought = `A few quick questions about #${taskId} before I assign it.`; headSt.action = 'talk'; }
+                }
+                const list = questions.map((q: { q: string; default: string }, i: number) => `${i + 1}) ${q.q} (default: ${q.default})`).join('  ');
+                this.broadcast('chat', { sender: head ? this.agentSpecs.get(head)!.name : 'Manager', text: `❓ Before I assign #${taskId} "${task.title}": ${list}  Answer in the Task Board, or click Proceed with Defaults.` });
+                this.broadcast('task-update', { id: taskId, agentId: head, task: task.title, status: 'awaiting_clarification', questions });
+            } else {
+                await this.dispatchTask(taskId, draft, state);
+            }
+        } catch (e: any) {
+            if (e?.kind === 'usage_limit') {
+                this.pauseForUsageLimit(e); // stays 'clarifying'; checked again when the office wakes
+            } else {
+                console.error(`[Clarify] #${taskId} check failed: ${e?.message}`);
+                await this.dispatchTask(taskId, this.basicBrief(task.title), state);
+            }
+        } finally {
+            this.gateRunning.delete(taskId);
+            if (head && !this.awaitingAnswers.size && this.state.agents.get(head)?.activity.startsWith('🤔')) this.setActivity(head, '');
+        }
+    }
+
+    private cleanBrief(b: any, title: string): TaskBrief {
+        const strs = (v: unknown, n: number, len: number) => (Array.isArray(v) ? v : []).map(x => String(x ?? '').trim().slice(0, len)).filter(Boolean).slice(0, n);
+        const files = [...new Set(strs(b?.outputFiles, 3, 80).map(f => sanitizeFileName(f)).filter((f): f is string => !!f))];
+        return {
+            goal: String(b?.goal || title).trim().slice(0, 200) || title,
+            format: b?.format ? String(b.format).trim().slice(0, 80) : undefined,
+            constraints: strs(b?.constraints, 5, 120),
+            outputFiles: files,
+        };
+    }
+
+    private async answerClarification(taskId: number, answers: string[], skipped: boolean) {
+        const task = await this.memoryStore.getTask(taskId);
+        if (!task || task.status !== 'awaiting_clarification') { this.awaitingAnswers.delete(taskId); return; }
+        const state = JSON.parse(task.clarify || '{}');
+        const questions: Array<{ q: string; default: string }> = state.questions || [];
+        const clarifications = questions.map((q, i) => ({ q: q.q, a: answers[i] || q.default, usedDefault: !answers[i] }));
+        const brief: TaskBrief = { ...(state.draft || this.basicBrief(task.title)), clarifications };
+        this.broadcast('chat', { sender: 'User', text: skipped ? `⏭️ #${taskId}: proceed with defaults` : `💬 #${taskId}: ${clarifications.map((c, i) => `${i + 1}) ${c.a}`).join('  ')}` });
+        this.awaitingAnswers.delete(taskId);
+        const head = this.headId();
+        if (head) {
+            this.refreshStatus(head);
+            if (!this.awaitingAnswers.size) { this.setActivity(head, ''); const st = this.state.agents.get(head); if (st) st.thought = ''; }
+        }
+        await this.dispatchTask(taskId, brief, state);
+    }
+
+    /** Compile the Task Brief and hand the task to the assignee (the gate's request choices, else auto-assign). */
+    private async dispatchTask(taskId: number, brief: TaskBrief, state: { requestedAgent?: string | null; requestedTier?: Tier | null }) {
+        const task = await this.memoryStore.getTask(taskId);
+        if (!task) return;
+        const tier = classifyTaskTier(this.cfg, task.title, state.requestedTier);
+        const assignee = state.requestedAgent && this.coreAgents.has(state.requestedAgent) ? state.requestedAgent : this.autoAssignAgent(tier);
+        const full: TaskBrief = { ...brief, folder: brief.folder || taskFolderName(new Date(), task.title) };
+        await this.memoryStore.updateTask(taskId, { status: 'in_progress', assigned_to: assignee, tier, brief: JSON.stringify(full) });
+        this.enqueueTask(assignee, taskId, task.title);
+        const name = this.agentSpecs.get(assignee)?.name || assignee;
+        this.broadcast('chat', { sender: 'System', text: `📋 #${taskId} "${task.title}" -> ${name} [${tier}] with brief: ${full.goal}${full.outputFiles.length ? ` | files: ${full.outputFiles.join(', ')}` : ''}` });
+        this.broadcast('task-update', { id: taskId, agentId: assignee, agentName: name, task: task.title, status: 'in_progress', tier, createdBy: null, brief: full });
+    }
+
     /** Auto-assign: opus-tier work goes to the head (else a manager); otherwise the least-busy non-manager. */
     private autoAssignAgent(tier: Tier): string {
         const specs = [...this.agentSpecs.values()];
@@ -933,8 +1091,10 @@ export class OfficeRoom extends Room<OfficeState> {
         if (st) { st.currentTask = title; if (!title) st.action = 'idle'; }
     }
 
-    private async createAndAssignTask(title: string, agentId: string, tier: Tier, createdBy: string | null) {
-        const id = await this.memoryStore.createTask(title, agentId, tier, createdBy);
+    private async createAndAssignTask(title: string, agentId: string, tier: Tier, createdBy: string | null,
+        extra: { brief?: TaskBrief | null; parentId?: number | null } = {}) {
+        const brief = extra.brief ? { ...extra.brief, folder: extra.brief.folder || (extra.parentId ? undefined : taskFolderName(new Date(), title)) } : null;
+        const id = await this.memoryStore.createTask(title, agentId, tier, createdBy, { brief: brief ? JSON.stringify(brief) : null, parentId: extra.parentId ?? null });
         this.enqueueTask(agentId, id, title);
         const name = this.agentSpecs.get(agentId)?.name || agentId;
         const by = createdBy ? this.agentSpecs.get(createdBy)?.name || createdBy : 'User';
@@ -1039,6 +1199,7 @@ export class OfficeRoom extends Room<OfficeState> {
             currentTask: task ? {
                 id: task.id, title: task.title, step, maxSteps: maxTaskSteps,
                 createdBy: task.created_by ? this.agentSpecs.get(task.created_by)?.name || task.created_by : 'User',
+                brief: await this.briefTextFor(task),
             } : null,
             recentMessages: inbox,
             memories: recent.map(m => `[${m.type}] ${m.content.slice(0, 200)}`),
@@ -1086,6 +1247,16 @@ export class OfficeRoom extends Room<OfficeState> {
         this.broadcastUsage();
     }
 
+    /** The brief a task works to: its own, or (for a delegated part) its root task's. */
+    private async briefTextFor(task: TaskRow): Promise<string | undefined> {
+        const root = task.parent_id ? await this.memoryStore.getTask(task.parent_id) : task;
+        if (!root?.brief) return undefined;
+        try {
+            const b = JSON.parse(root.brief) as TaskBrief;
+            return (task.parent_id ? `Overall request #${root.id}: ${root.title}\n` : '') + renderBrief(b);
+        } catch { return undefined; }
+    }
+
     private async applyDecision(id: string, d: Decision, task?: TaskRow) {
         const spec = this.agentSpecs.get(id)!;
         if (d.action === 'talk' || d.action === 'meeting') d.message = sanitizeSpeech(d.message || '');
@@ -1106,7 +1277,7 @@ export class OfficeRoom extends Room<OfficeState> {
                 return;
             }
             const tier = classifyTaskTier(this.cfg, d.task.title);
-            const newId = await this.createAndAssignTask(d.task.title, assignee, tier, id);
+            const newId = await this.createAndAssignTask(d.task.title, assignee, tier, id, { parentId: task ? task.parent_id || task.id : null });
             await this.remember(id, `Delegated #${newId} "${d.task.title}" to ${this.agentSpecs.get(assignee)!.name}`, 'task_result', 0.8);
         } else if (d.action === 'complete') {
             const web = d.meta?.toolTurns ? `🔎 Web-sourced (${d.meta.toolTurns} tool call${d.meta.toolTurns > 1 ? 's' : ''}); verify links.\n` : '';
