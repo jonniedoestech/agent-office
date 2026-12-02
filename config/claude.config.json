@@ -90,6 +90,21 @@
     "id": "jon",
     "name": "Jon",
     "x": 18,
-    "y": 20
+    "y": 30
+  },
+  "rooms": {
+    "firstActivityDelayMs": 45000,
+    "gossipEveryMs": 150000,
+    "tinkerEveryMs": 240000,
+    "gatherTimeoutMs": 45000,
+    "activityHoldMs": 12000,
+    "maxRoomCallsPerSession": 12,
+    "casualTier": "haiku",
+    "meetingTier": "sonnet"
+  },
+  "webSearch": {
+    "maxStepsPerAgent": 8,
+    "maxStepsPerTask": 3,
+    "maxBudgetUsdPerCall": 0.2
   }
 }

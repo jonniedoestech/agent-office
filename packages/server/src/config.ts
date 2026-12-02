@@ -14,6 +14,8 @@ export interface AgentSpec {
     head?: boolean;
     /** id of the agent this one reports to. */
     reportsTo?: string;
+    /** May use web search/fetch (and nothing else). */
+    webSearch?: boolean;
     brief: string;
     x: number;
     y: number;
@@ -32,8 +34,27 @@ export interface PlayerSpec {
 export interface ClaudeConfig {
     claudeBin: string;
     models: Record<Tier, string>;
+    /** Extra args before the CLI flags (e.g. a script path when claudeBin is node). Optional. */
+    claudeBinArgs?: string[];
     agents: AgentSpec[];
     player?: PlayerSpec;
+    rooms: {
+        firstActivityDelayMs: number;
+        gossipEveryMs: number;
+        tinkerEveryMs: number;
+        gatherTimeoutMs: number;
+        activityHoldMs: number;
+        /** Hard cap on extra Claude calls from gossip/tinkering/meetings per session. */
+        maxRoomCallsPerSession: number;
+        casualTier: Tier;
+        meetingTier: Tier;
+    };
+    /** Tighter limits for agents allowed to search the web. */
+    webSearch: {
+        maxStepsPerAgent: number;
+        maxStepsPerTask: number;
+        maxBudgetUsdPerCall: number;
+    };
     routing: {
         defaultTaskTier: Tier;
         summaryTier: Tier;

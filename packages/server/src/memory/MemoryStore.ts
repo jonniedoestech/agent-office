@@ -25,6 +25,7 @@ export interface AgentProfile {
     manager?: boolean;
     head?: boolean;
     reportsTo?: string;
+    webSearch?: boolean;
     x: number;
     y: number;
 }
@@ -102,6 +103,7 @@ export class MemoryStore {
             try { await this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch { /* exists */ }
         }
         try { await this.db.exec('ALTER TABLE memories ADD COLUMN embedding TEXT'); } catch { /* exists */ }
+        try { await this.db.exec('ALTER TABLE agent_profiles ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0'); } catch { /* exists */ }
 
         console.log('[MemoryStore] SQLite initialized at', dbPath);
     }
@@ -181,6 +183,12 @@ export class MemoryStore {
         return row?.steps || 0;
     }
 
+    /** Undo a step that never reached Claude (e.g. usage limit), so it does not count against the task. */
+    async decrementTaskSteps(id: number): Promise<void> {
+        if (!this.db) return;
+        await this.db.run('UPDATE tasks SET steps = MAX(0, steps - 1) WHERE id = ?', [id]);
+    }
+
     async finishTask(id: number, status: 'completed' | 'blocked', result: string): Promise<void> {
         if (!this.db) return;
         await this.db.run(
@@ -196,8 +204,8 @@ export class MemoryStore {
         if (!this.db) return;
         for (const s of specs) {
             await this.db.run(
-                'INSERT OR IGNORE INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y]
+                'INSERT OR IGNORE INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y, web_search) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y, s.webSearch ? 1 : 0]
             );
         }
     }
@@ -207,17 +215,18 @@ export class MemoryStore {
         const rows = await this.db.all('SELECT * FROM agent_profiles ORDER BY head DESC, manager DESC, created_at ASC');
         return rows.map((r: any) => ({
             id: r.id, name: r.name, role: r.role, brief: r.brief, tier: r.tier,
-            manager: !!r.manager, head: !!r.head, reportsTo: r.reports_to || undefined, x: r.x, y: r.y,
+            manager: !!r.manager, head: !!r.head, reportsTo: r.reports_to || undefined, x: r.x, y: r.y, webSearch: !!r.web_search,
         }));
     }
 
     async upsertAgent(s: AgentProfile): Promise<void> {
         if (!this.db) return;
         await this.db.run(
-            `INSERT INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y, web_search) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, role = excluded.role, brief = excluded.brief, tier = excluded.tier,
-               manager = excluded.manager, head = excluded.head, reports_to = excluded.reports_to, updated_at = datetime('now')`,
-            [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y]
+               manager = excluded.manager, head = excluded.head, reports_to = excluded.reports_to, x = excluded.x, y = excluded.y,
+               web_search = excluded.web_search, updated_at = datetime('now')`,
+            [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y, s.webSearch ? 1 : 0]
         );
     }
 

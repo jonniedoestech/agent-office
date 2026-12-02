@@ -15,6 +15,7 @@ export class AgentState extends Schema {
     @type('number') momentum: number;
     @type('string') model: string;
     @type('number') steps: number;
+    @type('string') activity: string;
 
     constructor(id: string, name: string) {
         super();
@@ -32,6 +33,7 @@ export class AgentState extends Schema {
         this.momentum = 0.4;
         this.model = '';
         this.steps = 0;
+        this.activity = '';
     }
 }
 
