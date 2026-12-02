@@ -114,6 +114,7 @@ export function TaskBoard() {
         if (s === 'completed') return '#00b894';
         if (s === 'in_progress') return '#fdcb6e';
         if (s === 'blocked') return '#e17055';
+        if (s === 'paused') return '#74b9ff';
         return '#dfe6e9';
     };
 
@@ -121,6 +122,7 @@ export function TaskBoard() {
         if (s === 'completed') return '✅';
         if (s === 'in_progress') return '🔄';
         if (s === 'blocked') return '⛔';
+        if (s === 'paused') return '⏸️';
         return '⏳';
     };
 

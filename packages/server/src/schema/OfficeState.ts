@@ -16,6 +16,8 @@ export class AgentState extends Schema {
     @type('string') model: string;
     @type('number') steps: number;
     @type('string') activity: string;
+    /** ACTIVE | GOING_TO_SLEEP | SLEEPING | WAKING | AWAITING_CLARIFICATION */
+    @type('string') status: string;
 
     constructor(id: string, name: string) {
         super();
@@ -34,6 +36,7 @@ export class AgentState extends Schema {
         this.model = '';
         this.steps = 0;
         this.activity = '';
+        this.status = 'ACTIVE';
     }
 }
 
@@ -43,6 +46,8 @@ export class OfficeState extends Schema {
     @type('number') timeScale: number = 1;
     /** Bunk beds in the Worker Bunk Room (one per worker); the UI draws this many. */
     @type('number') bedCount: number = 0;
+    /** Out of Claude credits: the office is asleep (sleeping rooms are dimmed in the UI). */
+    @type('boolean') sleeping: boolean = false;
 
     createAgent(id: string, name: string) {
         this.agents.set(id, new AgentState(id, name));

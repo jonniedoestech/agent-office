@@ -16,6 +16,7 @@ export class AgentState extends Schema {
     declare model: string;
     declare steps: number;
     declare activity: string;
+    declare status: string;
 }
 
 type("string")(AgentState.prototype, "id");
@@ -33,6 +34,7 @@ type("number")(AgentState.prototype, "momentum");
 type("string")(AgentState.prototype, "model");
 type("number")(AgentState.prototype, "steps");
 type("string")(AgentState.prototype, "activity");
+type("string")(AgentState.prototype, "status");
 
 
 export class OfficeState extends Schema {
@@ -40,9 +42,11 @@ export class OfficeState extends Schema {
     declare officeTime: string;
     declare timeScale: number;
     declare bedCount: number;
+    declare sleeping: boolean;
 }
 
 type({ map: AgentState })(OfficeState.prototype, "agents");
 type("string")(OfficeState.prototype, "officeTime");
 type("number")(OfficeState.prototype, "timeScale");
 type("number")(OfficeState.prototype, "bedCount");
+type("boolean")(OfficeState.prototype, "sleeping");

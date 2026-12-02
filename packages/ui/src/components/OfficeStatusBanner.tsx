@@ -6,6 +6,8 @@ interface OfficeStatus {
     reason: 'usage_limit' | 'budget' | 'steps' | null;
     message: string;
     resetAt: string | null;
+    simulated?: boolean;
+    sleeping?: boolean;
 }
 
 export function OfficeStatusBanner() {
@@ -37,6 +39,30 @@ export function OfficeStatusBanner() {
         setChecking(true);
         room.send('resume-office', {});
     };
+
+    if (limit) {
+        return (
+            <div role="status" style={{
+                position: 'fixed', top: 10, left: '50%', transform: 'translateX(-50%)', zIndex: 50,
+                maxWidth: 640, width: 'calc(100% - 32px)', boxSizing: 'border-box',
+                display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
+                backgroundColor: 'rgba(15,23,42,0.94)', border: '1px solid #6366f1', borderRadius: 999,
+                padding: '6px 8px 6px 16px', color: '#e0e7ff', fontSize: '12px', boxShadow: '0 6px 20px rgba(0,0,0,0.45)'
+            }}>
+                <span style={{ fontSize: '15px' }}>💤</span>
+                <span style={{ flex: 1, minWidth: 180 }}>
+                    <b>Claude credits depleted{status.simulated ? ' (simulated)' : ''}</b>: the office is asleep. Tasks are paused and kept.
+                    {status.resetAt && <span style={{ opacity: 0.75 }}> Resets: {status.resetAt}.</span>}
+                </span>
+                <button onClick={resume} disabled={checking} title={status.simulated ? 'Ends the simulation; no Claude call is made' : 'Runs one tiny check call; wakes the office only if Claude answers'} style={{
+                    padding: '5px 12px', borderRadius: 999, border: 'none', backgroundColor: '#6366f1', color: 'white',
+                    fontWeight: 'bold', fontSize: '11px', cursor: checking ? 'default' : 'pointer', opacity: checking ? 0.7 : 1
+                }}>
+                    {checking ? 'Checking...' : 'Credits Restored — Wake Office'}
+                </button>
+            </div>
+        );
+    }
 
     return (
         <div style={{

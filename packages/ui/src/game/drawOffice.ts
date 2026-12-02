@@ -19,7 +19,7 @@ const ROOM_LABELS: Record<string, string> = {
 };
 
 /** Blanket colours for bunk beds (cycled by slot). */
-const BLANKETS = [0x3b82f6, 0x16a34a, 0xd97706, 0x9333ea, 0xdc2626, 0x0d9488];
+export const BLANKETS = [0x3b82f6, 0x16a34a, 0xd97706, 0x9333ea, 0xdc2626, 0x0d9488];
 
 function planks(g: G, r: Rect, base: number, line: number): void {
     const p = px(r);
@@ -508,7 +508,7 @@ export function drawOffice(scene: Phaser.Scene): void {
         if (room.id === 'lab') ly = room.area.y * T + 1;
         if (room.id === 'office') { lx = (room.area.x + 1) * T; ly = room.area.y * T + 2; }
         if (room.id === 'pantry') ly = room.area.y * T + 18;
-        if (room.id === 'bunks') { lx = (room.area.x + 3) * T; ly = (room.area.y + room.area.h - 2) * T + 2; } // clear of lockers and beds
+        if (room.id === 'bunks') { lx = (room.area.x + 3) * T; ly = (room.area.y + room.area.h - 1) * T + 3; } // clear of lockers and beds
         if (room.id === 'manager-room') { lx = room.area.x * T + 4; ly = (room.area.y + 2) * T + 2; }
         if (room.id === 'corridor') { lx = (room.area.x + 5) * T; ly = (room.area.y + 2) * T + 3; }
         scene.add.text(lx, ly, text, {

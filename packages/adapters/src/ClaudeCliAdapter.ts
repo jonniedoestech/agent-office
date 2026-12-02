@@ -48,6 +48,11 @@ export class ClaudeCliAdapter implements InferenceAdapter {
     private readonly timeoutMs: number;
     private readonly maxBudget: number;
     private readonly binArgs: string[];
+    /**
+     * Dev toggle "Simulate Out of Credits": every call fails exactly like a real subscription limit,
+     * but no claude process is started, so testing the sleep flow costs nothing.
+     */
+    public simulateUsageLimit = false;
 
     constructor(opts: ClaudeCliOptions = {}) {
         this.bin = opts.bin || 'claude';
@@ -91,6 +96,7 @@ export class ClaudeCliAdapter implements InferenceAdapter {
     }
 
     async complete(request: CompletionRequest): Promise<CompletionResponse> {
+        if (this.simulateUsageLimit) throw new UsageLimitError('Simulated usage limit (dev toggle): no Claude call was made', null);
         const system = request.messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
         const convo = request.messages.filter(m => m.role !== 'system');
         const stdin = convo.length === 1

@@ -6,7 +6,7 @@ export interface TaskRow {
     id: number;
     title: string;
     assigned_to: string | null;
-    status: 'pending' | 'in_progress' | 'completed' | 'blocked';
+    status: 'pending' | 'in_progress' | 'paused' | 'completed' | 'blocked';
     tier: string | null;
     model: string | null;
     result: string | null;
@@ -173,7 +173,16 @@ export class MemoryStore {
     /** Open tasks per agent (oldest first) so work resumes after a restart. */
     async getOpenTasks(): Promise<TaskRow[]> {
         if (!this.db) return [];
-        return this.db.all("SELECT * FROM tasks WHERE status IN ('pending','in_progress') AND assigned_to IS NOT NULL ORDER BY id ASC");
+        return this.db.all("SELECT * FROM tasks WHERE status IN ('pending','in_progress','paused') AND assigned_to IS NOT NULL ORDER BY id ASC");
+    }
+
+    /** Pause/resume bookkeeping for open tasks (out of credits). Only touches tasks that are still open. */
+    async setOpenTaskStatus(ids: number[], status: 'paused' | 'in_progress'): Promise<void> {
+        if (!this.db || ids.length === 0) return;
+        await this.db.run(
+            `UPDATE tasks SET status = ? WHERE id IN (${ids.map(() => '?').join(',')}) AND status IN ('pending','in_progress','paused')`,
+            [status, ...ids]
+        );
     }
 
     async incrementTaskSteps(id: number, model: string): Promise<number> {

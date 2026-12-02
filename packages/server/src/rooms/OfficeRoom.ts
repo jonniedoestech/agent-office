@@ -33,6 +33,8 @@ export function sanitizeSpeech(text: string): string {
 
 type ActivityKind = 'gossip' | 'tinker' | 'meeting';
 type PauseReason = 'usage_limit' | 'budget' | 'steps' | null;
+/** Per-agent sleep lifecycle while the office is out of Claude credits. */
+type SleepPhase = 'ACTIVE' | 'GOING_TO_SLEEP' | 'SLEEPING' | 'WAKING';
 interface RoomGroup { kind: ActivityKind; members: string[]; room: RoomId; agenda?: string; chairId?: string; started: boolean; createdAt: number; doneAt?: number }
 
 export class OfficeRoom extends Room<OfficeState> {
@@ -64,6 +66,8 @@ export class OfficeRoom extends Room<OfficeState> {
     private lastPlayerMove = 0;
     private seats: Map<string, Tile> = new Map();
     private beds: Map<string, BedSlot> = new Map();
+    private sleepPhase: Map<string, SleepPhase> = new Map();
+    private officeAsleep = false;
     private paths: Map<string, { goal: string; steps: Tile[] }> = new Map();
     private stuckTicks: Map<string, number> = new Map();
     private talkTargets: Map<string, { id: string; until: number }> = new Map();
@@ -74,7 +78,7 @@ export class OfficeRoom extends Room<OfficeState> {
     private roomTick = 0;
     private nextGossipAt = Date.now() + this.cfg.rooms.firstActivityDelayMs;
     private nextTinkerAt = Date.now() + this.cfg.rooms.firstActivityDelayMs + this.cfg.rooms.tinkerEveryMs / 2;
-    private pauseInfo: { reason: PauseReason; message: string; resetAt: string | null } = { reason: null, message: '', resetAt: null };
+    private pauseInfo: { reason: PauseReason; message: string; resetAt: string | null; simulated?: boolean } = { reason: null, message: '', resetAt: null };
     private probeTimer?: NodeJS.Timeout;
     private probing = false;
     private lastProbeReset: string | null = null;
@@ -112,6 +116,9 @@ export class OfficeRoom extends Room<OfficeState> {
 
     async onCreate(options: any) {
         OfficeRoom.activeRoom = this;
+        // Keep the office running when the last browser tab closes or reloads; otherwise a page reload would rebuild
+        // the room and silently drop a pause (e.g. the out-of-credits sleep) and in-memory queues.
+        this.autoDispose = false;
         this.setState(new OfficeState());
 
         // Initialize memory store
@@ -139,7 +146,9 @@ export class OfficeRoom extends Room<OfficeState> {
         this.spawnPlayer();
 
         // Resume open tasks persisted from a previous run.
-        for (const t of await this.memoryStore.getOpenTasks()) {
+        const open = await this.memoryStore.getOpenTasks();
+        await this.memoryStore.setOpenTaskStatus(open.filter(t => t.status === 'paused').map(t => t.id), 'in_progress');
+        for (const t of open) {
             if (t.assigned_to && this.coreAgents.has(t.assigned_to)) this.enqueueTask(t.assigned_to, t.id, t.title);
         }
 
@@ -230,11 +239,21 @@ export class OfficeRoom extends Room<OfficeState> {
         this.onMessage('player-reset', () => this.resetPlayer('Home key'));
 
         // Resume after the step/budget caps paused the office.
-        this.onMessage('reset-budget', () => this.resetBudget());
+        this.onMessage('reset-budget', () => {
+            if (this.pauseInfo.reason === 'usage_limit') this.wakeFromCreditsPause('task board'); // never skip the credit check
+            else this.resetBudget();
+        });
         // Banner "Resume": for a usage limit, check Claude with one tiny call first; otherwise reset caps.
         this.onMessage('resume-office', () => {
-            if (this.pauseInfo.reason === 'usage_limit') void this.probeAndResume(false);
+            if (this.pauseInfo.reason === 'usage_limit') this.wakeFromCreditsPause('banner');
             else this.resetBudget();
+        });
+
+        // Dev toggle: { out: true } simulates running out of credits (no Claude calls are made while it is on);
+        // { out: false } wakes the office (a simulated pause wakes at once; a real one is checked with one tiny call).
+        this.onMessage('dev-credits', (_client, message) => {
+            if (message?.out) this.simulateOutOfCredits();
+            else if (this.pauseInfo.reason === 'usage_limit') this.wakeFromCreditsPause('dev toggle');
         });
 
         // Save office layout from editor
@@ -450,6 +469,12 @@ export class OfficeRoom extends Room<OfficeState> {
     }
 
     private goalFor(id: string, st: AgentState): { key: string; tile: Tile } {
+        const phase = this.sleepPhase.get(id);
+        if (phase === 'GOING_TO_SLEEP' || phase === 'SLEEPING') {
+            const bed = this.beds.get(id);
+            // No bed (bunk room full): sleep on the bunk-room floor near the door.
+            return { key: 'bed', tile: bed ? bed.stand : nearestWalkable(45, 17) };
+        }
         const act = this.activities.get(id);
         if (act) return { key: `act:${act.groupId}`, tile: act.spot };
         const talk = this.talkTargets.get(id);
@@ -473,6 +498,8 @@ export class OfficeRoom extends Room<OfficeState> {
         if (st.x === goalTile[0] && st.y === goalTile[1]) {
             this.stuckTicks.set(id, 0); this.paths.delete(id);
             if (goal.key === 'seat' && st.direction !== 'up') st.direction = 'up'; // seated: face the desk (above the chair)
+            if (goal.key === 'bed') this.lieDown(id, st);
+            else if (goal.key === 'seat' && this.sleepPhase.get(id) === 'WAKING') this.setPhase(id, 'ACTIVE');
             return;
         }
         let p = this.paths.get(id);
@@ -491,6 +518,96 @@ export class OfficeRoom extends Room<OfficeState> {
         if (nx > st.x) st.direction = 'right'; else if (nx < st.x) st.direction = 'left'; else if (ny > st.y) st.direction = 'down'; else st.direction = 'up';
         st.x = nx; st.y = ny;
         this.stuckTicks.set(id, 0);
+    }
+
+    // ─── OUT OF CREDITS: sleep and wake (builds on the usage-limit pause) ───
+
+    private setPhase(id: string, phase: SleepPhase) {
+        this.sleepPhase.set(id, phase);
+        this.refreshStatus(id);
+        const label: Record<SleepPhase, string> = { ACTIVE: '', GOING_TO_SLEEP: '🛌 heading to bed', SLEEPING: '💤 sleeping', WAKING: '🌅 back to desk' };
+        this.setActivity(id, label[phase]);
+    }
+
+    /** One status field per character: sleep lifecycle first, then the manager's clarification state. */
+    private refreshStatus(id: string) {
+        const st = this.state.agents.get(id);
+        if (!st) return;
+        const phase = this.sleepPhase.get(id) || 'ACTIVE';
+        st.status = phase !== 'ACTIVE' ? phase : this.awaitingClarification(id) ? 'AWAITING_CLARIFICATION' : 'ACTIVE';
+    }
+
+    /** Hook for the clarification gate (Feature 4); false until a request is waiting on the user. */
+    private awaitingClarification(_id: string): boolean { return false; }
+
+    /** Arrived beside the bed: get in (the character now occupies the bed tile until woken). */
+    private lieDown(id: string, st: AgentState) {
+        if (this.sleepPhase.get(id) !== 'GOING_TO_SLEEP') return;
+        const bed = this.beds.get(id);
+        if (bed) { st.x = bed.sleep[0]; st.y = bed.sleep[1]; }
+        st.direction = 'down';
+        st.thought = '';
+        st.action = 'idle';
+        this.setPhase(id, 'SLEEPING');
+    }
+
+    /** Everyone stops and heads to bed. Safe to call repeatedly. In-flight calls finish (their results are kept). */
+    private goToSleep() {
+        if (this.officeAsleep) return;
+        this.officeAsleep = true;
+        this.state.sleeping = true;
+        for (const gid of [...this.groups.keys()]) this.endGroup(gid);
+        this.meetingActive = false;
+        this.talkTargets.clear();
+        this.paths.clear();
+        for (const id of this.coreAgents.keys()) {
+            const st = this.state.agents.get(id);
+            if (st) { st.thought = ''; st.action = 'idle'; }
+            if (this.sleepPhase.get(id) !== 'SLEEPING') this.setPhase(id, 'GOING_TO_SLEEP');
+        }
+        void this.markOpenTasks('paused');
+    }
+
+    /** Get out of bed and walk back to the desk; agents resume thinking once seated. Safe to call repeatedly. */
+    private wakeUp() {
+        if (!this.officeAsleep) return;
+        this.officeAsleep = false;
+        this.state.sleeping = false;
+        this.paths.clear();
+        for (const id of this.coreAgents.keys()) {
+            const st = this.state.agents.get(id);
+            const bed = this.beds.get(id);
+            if (st && bed && st.x === bed.sleep[0] && st.y === bed.sleep[1]) { st.x = bed.stand[0]; st.y = bed.stand[1]; }
+            this.setPhase(id, 'WAKING');
+        }
+        void this.markOpenTasks('in_progress');
+    }
+
+    /** Queued and in-flight tasks are kept (queues untouched); their visible status follows the pause. */
+    private async markOpenTasks(status: 'paused' | 'in_progress') {
+        const ids = [...new Set([...this.taskQueues.values()].flat())];
+        if (!ids.length) return;
+        await this.memoryStore.setOpenTaskStatus(ids, status);
+        for (const [agentId, q] of this.taskQueues) {
+            for (const id of q) this.broadcast('task-update', { id, agentId, agentName: this.agentSpecs.get(agentId)?.name, task: this.taskTitles.get(id), status });
+        }
+        if (status === 'paused') this.broadcast('chat', { sender: 'System', text: `⏸️ ${ids.length} task${ids.length > 1 ? 's' : ''} paused and kept: ${ids.map(i => `#${i}`).join(', ')}` });
+    }
+
+    private simulateOutOfCredits() {
+        this.adapter.simulateUsageLimit = true;
+        if (this.pauseInfo.reason === 'usage_limit') return; // already asleep
+        this.pauseForUsageLimit({ message: 'Simulated (dev toggle)', resetAt: null }, true);
+    }
+
+    /** "Credits Restored — Wake Office": a simulated pause wakes at once (no call); a real one is checked first. */
+    private wakeFromCreditsPause(source: string) {
+        if (this.pauseInfo.simulated) {
+            this.adapter.simulateUsageLimit = false;
+            this.clearPause(`Credits restored (simulated, via ${source}). Waking the office.`);
+        } else {
+            void this.probeAndResume(false);
+        }
     }
 
     private bumpStuck(id: string, st: AgentState, goalTile: Tile) {
@@ -701,7 +818,7 @@ export class OfficeRoom extends Room<OfficeState> {
     // ─── PAUSE / RESUME (budget, steps, Claude usage limit) ───
 
     private statusPayload() {
-        return { paused: this.paused, reason: this.pauseInfo.reason, message: this.pauseInfo.message, resetAt: this.pauseInfo.resetAt };
+        return { paused: this.paused, reason: this.pauseInfo.reason, message: this.pauseInfo.message, resetAt: this.pauseInfo.resetAt, simulated: !!this.pauseInfo.simulated, sleeping: this.officeAsleep };
     }
 
     private setPaused(reason: PauseReason, message: string, resetAt: string | null = null) {
@@ -713,21 +830,26 @@ export class OfficeRoom extends Room<OfficeState> {
     }
 
     private clearPause(note: string) {
+        const wasCredits = this.pauseInfo.reason === 'usage_limit';
         this.paused = false;
         this.pauseInfo = { reason: null, message: '', resetAt: null };
         if (this.probeTimer) { clearTimeout(this.probeTimer); this.probeTimer = undefined; }
         this.broadcast('office-status', this.statusPayload());
         this.broadcast('chat', { sender: 'System', text: `▶️ ${note}` });
         this.broadcastUsage();
+        if (wasCredits) this.wakeUp();
     }
 
     /** Never retries in a loop: pause, tell the user, and at most schedule one check after the reported reset time. */
-    private pauseForUsageLimit(e: { message?: string; resetAt?: string | null }) {
+    private pauseForUsageLimit(e: { message?: string; resetAt?: string | null }, simulated = false) {
         if (this.pauseInfo.reason === 'usage_limit') return;
         const resetAt = e.resetAt ?? null;
-        console.warn(`[Claude] Usage limit reached: ${e.message} (reset: ${resetAt || 'unknown'})`);
-        this.setPaused('usage_limit', `Claude usage limit reached. The office is paused and nothing is retried automatically.${resetAt ? ` Limit resets: ${resetAt}.` : ''} Click Resume once your limit has reset.`, resetAt);
-        this.scheduleProbe(resetAt);
+        console.warn(`[Claude] Usage limit reached: ${e.message} (reset: ${resetAt || 'unknown'})${simulated ? ' [simulated]' : ''}`);
+        this.setPaused('usage_limit', `${simulated ? 'Simulated: ' : ''}Claude credits are used up, so the office is asleep. Tasks are paused and kept; nothing is retried automatically.${resetAt ? ` Limit resets: ${resetAt}.` : ''}`, resetAt);
+        this.pauseInfo.simulated = simulated;
+        this.broadcast('office-status', this.statusPayload());
+        this.goToSleep();
+        if (!simulated) this.scheduleProbe(resetAt);
     }
 
     private scheduleProbe(resetAt: string | null) {
@@ -740,7 +862,7 @@ export class OfficeRoom extends Room<OfficeState> {
 
     /** One tiny Haiku call to check Claude is usable again before resuming. */
     private async probeAndResume(auto: boolean) {
-        if (this.probing || this.pauseInfo.reason !== 'usage_limit') return;
+        if (this.probing || this.pauseInfo.reason !== 'usage_limit' || this.pauseInfo.simulated) return;
         this.probing = true;
         try {
             const res = await this.adapter.complete({
@@ -759,6 +881,7 @@ export class OfficeRoom extends Room<OfficeState> {
                     ? `Still over the Claude usage limit${auto ? ' (automatic check)' : ''}. The office stays paused.${resetAt ? ` Limit resets: ${resetAt}.` : ''}`
                     : `Could not reach Claude: ${String(e?.message || e).slice(0, 140)}. The office stays paused.`,
                 resetAt,
+                simulated: false,
             };
             this.broadcast('office-status', this.statusPayload());
             // Only one automatic check per new reset time; a manual Resume never schedules more.
@@ -829,6 +952,7 @@ export class OfficeRoom extends Room<OfficeState> {
     /** Event-driven: an agent only thinks when it has a task or unread messages, within step/budget caps. */
     private maybeThink(id: string) {
         if (this.paused || this.thinkingLocks.get(id)) return;
+        if ((this.sleepPhase.get(id) || 'ACTIVE') !== 'ACTIVE') return; // asleep or still walking back to the desk
         const agent = this.coreAgents.get(id);
         if (!agent) return;
         const hasWork = (this.taskQueues.get(id)?.length || 0) > 0 || agent.inbox.length > 0;
@@ -1061,6 +1185,7 @@ export class OfficeRoom extends Room<OfficeState> {
             this.demoTickCount = 0;
             this.state.agents.forEach((agent, key) => {
                 if (key === this.playerId) return; // Jon moves only by keyboard (also walkability-checked)
+                if (this.sleepPhase.get(key) === 'SLEEPING') return; // lying in bed until woken
                 this.stepAgent(key, agent);
                 this.updateAgentViralMetrics(key, agent.action);
             });

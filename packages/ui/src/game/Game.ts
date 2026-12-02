@@ -2,8 +2,8 @@ import Phaser from 'phaser';
 import * as Colyseus from 'colyseus.js';
 import { OfficeState, AgentState } from './schema';
 import { eventBus } from '../events';
-import { drawOffice, drawBunkBeds } from './drawOffice';
-import { OFFICE_LAYOUT } from '../../../core/src/office/OfficeLayout';
+import { drawOffice, drawBunkBeds, BLANKETS } from './drawOffice';
+import { OFFICE_LAYOUT, BUNK_SLOTS, bedAt } from '../../../core/src/office/OfficeLayout';
 
 /** Map text is rendered at 3x so it stays crisp when the camera zooms in. */
 const TEXT_RES = 3;
@@ -40,6 +40,10 @@ interface CharView {
     lastStepAt: number;
     stepMs: number;
     tween?: Phaser.Tweens.Tween;
+    sleeping: boolean;
+    blanket: Phaser.GameObjects.Graphics;
+    zzz: Phaser.GameObjects.Text;
+    zzzTween?: Phaser.Tweens.Tween;
 }
 
 let activeRoom: Colyseus.Room<OfficeState> | undefined;
@@ -85,6 +89,7 @@ export class OfficeScene extends Phaser.Scene {
     private worldW = OFFICE_LAYOUT.width * OFFICE_LAYOUT.tile;
     private worldH = OFFICE_LAYOUT.height * OFFICE_LAYOUT.tile;
     private bedLayer?: Phaser.GameObjects.Graphics;
+    private dimLayer?: Phaser.GameObjects.Graphics;
     /** Until the user zooms with the wheel, the zoom is fitted to the window so the whole office is centred. */
     private userZoomed = false;
     private heldMoveKeys: Set<'left' | 'right' | 'up' | 'down'> = new Set();
@@ -132,6 +137,12 @@ export class OfficeScene extends Phaser.Scene {
 
             drawOffice(this);
             this.bedLayer = this.add.graphics().setDepth(0.5); // bunk beds, one per worker (count from the server)
+            // Night lighting for the sleeping rooms: below the characters, so sleepers and their Zzz stay readable.
+            this.dimLayer = this.add.graphics().setDepth(9).setAlpha(0);
+            for (const room of OFFICE_LAYOUT.rooms.filter(r => r.id === 'bunks' || r.id === 'manager-room')) {
+                this.dimLayer.fillStyle(0x020617, 1);
+                this.dimLayer.fillRect(room.area.x * 16, room.area.y * 16, room.area.w * 16, room.area.h * 16);
+            }
             this.tooltip = this.add.text(0, 0, '', {
                 fontSize: '7px', color: '#ffffff', backgroundColor: '#0d1118f2', padding: { x: 4, y: 3 },
                 wordWrap: { width: 170, useAdvancedWrap: true }, resolution: TEXT_RES,
@@ -304,6 +315,13 @@ export class OfficeScene extends Phaser.Scene {
                 const drawBeds = () => { if (this.bedLayer) drawBunkBeds(this.bedLayer, Number(state.bedCount || 0)); };
                 drawBeds();
                 state.listen('bedCount', drawBeds);
+                const applyNight = () => {
+                    if (!this.dimLayer) return;
+                    this.tweens.killTweensOf(this.dimLayer);
+                    this.tweens.add({ targets: this.dimLayer, alpha: state.sleeping ? 0.5 : 0, duration: 2500, ease: 'Sine.easeInOut' });
+                };
+                applyNight();
+                state.listen('sleeping', applyNight);
 
                 // Bind chat bus
                 this.room!.onMessage('chat', (message: any) => {
@@ -356,9 +374,15 @@ export class OfficeScene extends Phaser.Scene {
                     } else {
                         sprite = this.add.rectangle(0, SPRITE_Y, 16, 32, 0x3a86ff);
                     }
+                    // Sleeping: a blanket over the body and a slow Zzz (hidden while awake).
+                    const blanket = this.add.graphics().setVisible(false);
+                    const zzz = this.add.text(9, -26, 'z Z z', {
+                        fontSize: '7px', fontStyle: 'bold', color: '#dbeafe', stroke: '#0b1220', strokeThickness: 2, resolution: TEXT_RES,
+                    }).setOrigin(0, 1).setVisible(false);
                     const view: CharView = {
                         container, sprite, charKey, facing: facingOf(agent.direction), walking: false,
                         movingUntil: 0, lastStepAt: 0, stepMs: isPlayer ? PLAYER_STEP_MS : AGENT_STEP_MS,
+                        sleeping: false, blanket, zzz,
                     };
                     this.chars.set(sessionId, view);
 
@@ -393,7 +417,7 @@ export class OfficeScene extends Phaser.Scene {
                     }).setOrigin(0.5, 0);
                     activityLabel.setVisible(false);
 
-                    container.add([focusRing, sprite, speech, emoteBubble, label, activityLabel]);
+                    container.add([focusRing, sprite, blanket, zzz, speech, emoteBubble, label, activityLabel]);
                     container.setSize(24, 40);
                     container.setDepth(DEPTH_CHAR);
                     container.setInteractive();
@@ -481,10 +505,15 @@ export class OfficeScene extends Phaser.Scene {
                         const shownName = isPlayer ? `${agent.name} (you)` : agent.name;
                         if (label.text !== shownName) label.setText(shownName);
                         const act = (agent as any).activity || '';
-                        if (act !== lastActivity) { lastActivity = act; activityLabel.setText(clip(act, 24)); activityLabel.setVisible(!!act); }
+                        if (act !== lastActivity) { lastActivity = act; activityLabel.setText(clip(act, 24)); }
+                        activityLabel.setVisible(!!act && agent.status !== 'SLEEPING'); // sleepers show Zzz instead (beds sit close together)
 
+                        // Sleep pose: lying in the bed (getting in or out is a placement, not a walking step).
+                        const asleep = agent.status === 'SLEEPING';
+                        if (asleep !== view.sleeping) this.setSleeping(view, asleep, agent.x, agent.y);
                         // Movement drives the walk: only an actual tile change starts or continues the stride.
-                        if (agent.x !== prevX || agent.y !== prevY) this.onCharStep(view, prevX, prevY, agent.x, agent.y);
+                        else if (view.sleeping) { /* lying still */ }
+                        else if (agent.x !== prevX || agent.y !== prevY) this.onCharStep(view, prevX, prevY, agent.x, agent.y);
                         else if (!view.walking && facingOf(agent.direction) !== view.facing) {
                             view.facing = facingOf(agent.direction); // e.g. turned to face the desk after sitting down
                             this.setIdlePose(view);
@@ -587,6 +616,38 @@ export class OfficeScene extends Phaser.Scene {
             s.anims.timeScale = Phaser.Math.Clamp(AGENT_STEP_MS / v.stepMs, 0.8, 3); // 8 fps cycle = one stride per tile at agent pace
         }
         v.walking = true;
+    }
+
+    /** Lie down in (or get out of) the bed covering this tile: head on the pillow, blanket over the body, Zzz. */
+    private setSleeping(v: CharView, on: boolean, x: number, y: number) {
+        v.tween?.stop();
+        v.tween = undefined;
+        v.sleeping = on;
+        v.zzzTween?.stop();
+        v.zzzTween = undefined;
+        this.stopWalking(v);
+        if (!on) {
+            v.blanket.setVisible(false);
+            v.zzz.setVisible(false);
+            v.container.setPosition(tileCentre(x), tileCentre(y));
+            return;
+        }
+        const bed = bedAt(x, y);
+        const cx = bed ? (bed.x + bed.w / 2) * 16 : tileCentre(x);
+        const cy = bed ? (bed.y + bed.h / 2) * 16 : tileCentre(y);
+        v.container.setPosition(cx, cy - SPRITE_Y); // sprite centred on the bed
+        v.facing = 'down';
+        this.setIdlePose(v);
+        const w = bed ? bed.w * 16 - 2 : 14;
+        const slot = bed ? BUNK_SLOTS.findIndex(b => b.bed.x === bed.x && b.bed.y === bed.y) : -1;
+        const colour = slot >= 0 ? BLANKETS[slot % BLANKETS.length] : 0x7c1d3a;
+        v.blanket.clear();
+        v.blanket.fillStyle(colour, 1).fillRect(-w / 2, -12, w, 19);
+        v.blanket.fillStyle(0xffffff, 0.55).fillRect(-w / 2, -12, w, 2); // folded sheet
+        v.blanket.fillStyle(0x000000, 0.15).fillRect(-w / 2, 4, w, 3);
+        v.blanket.setVisible(true);
+        v.zzz.setVisible(true).setAlpha(1).setY(-26);
+        v.zzzTween = this.tweens.add({ targets: v.zzz, y: -31, alpha: 0.35, duration: 1400, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
     }
 
     private stopWalking(v: CharView) {
