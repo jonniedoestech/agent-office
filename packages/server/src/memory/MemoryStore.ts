@@ -2,33 +2,34 @@ import sqlite3 from 'sqlite3';
 import { open, Database } from 'sqlite';
 import { MemoryEntry } from '@agent-office/core';
 
-function cosineSimilarity(a: number[], b: number[]): number {
-    if (a.length !== b.length) return 0;
-    let dot = 0, magA = 0, magB = 0;
-    for (let i = 0; i < a.length; i++) {
-        dot += a[i] * b[i]; magA += a[i] * a[i]; magB += b[i] * b[i];
-    }
-    return dot / (Math.sqrt(magA) * Math.sqrt(magB) || 1);
+export interface TaskRow {
+    id: number;
+    title: string;
+    assigned_to: string | null;
+    status: 'pending' | 'in_progress' | 'completed' | 'blocked';
+    tier: string | null;
+    model: string | null;
+    result: string | null;
+    created_by: string | null;
+    steps: number;
+    created_at: string;
+    completed_at: string | null;
 }
 
+/**
+ * Persistent agent memory + tasks in SQLite.
+ * Memory is kept small for prompts: a rolling per-agent summary (agent_summaries) plus the latest few raw entries.
+ * Embeddings (previously via Ollama) were removed; recall is recency + importance.
+ */
 export class MemoryStore {
     private db?: Database;
-    private ollamaUrl: string;
 
-    constructor(ollamaUrl: string = 'http://localhost:11434') {
-        this.ollamaUrl = ollamaUrl;
-    }
-
-    async initialize(dbPath: string = './data/office-memory.db') {
-        // Ensure data directory exists
+    async initialize(dbPath: string = process.env.MEMORY_DB_PATH || './data/office-memory.db') {
         const { mkdir } = await import('fs/promises');
         const path = await import('path');
         await mkdir(path.dirname(dbPath), { recursive: true });
 
-        this.db = await open({
-            filename: dbPath,
-            driver: sqlite3.Database
-        });
+        this.db = await open({ filename: dbPath, driver: sqlite3.Database });
 
         await this.db.exec(`
             CREATE TABLE IF NOT EXISTS memories (
@@ -43,7 +44,6 @@ export class MemoryStore {
                 created_at TEXT DEFAULT (datetime('now'))
             );
             CREATE INDEX IF NOT EXISTS idx_memories_agent ON memories(agent_id);
-            CREATE INDEX IF NOT EXISTS idx_memories_importance ON memories(importance DESC);
 
             CREATE TABLE IF NOT EXISTS tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,6 +54,13 @@ export class MemoryStore {
                 completed_at TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS agent_summaries (
+                agent_id TEXT PRIMARY KEY,
+                summary TEXT NOT NULL,
+                last_memory_id INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT DEFAULT (datetime('now'))
+            );
+
             CREATE TABLE IF NOT EXISTS office_layout (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 layout_json TEXT NOT NULL,
@@ -62,119 +69,99 @@ export class MemoryStore {
             );
         `);
 
-        // Migration: add embedding column to existing databases
-        try {
-            await this.db.exec('ALTER TABLE memories ADD COLUMN embedding TEXT');
-        } catch {
-            // Column already exists — ignore
+        // Migrations for databases created by the upstream version.
+        for (const col of ['tier TEXT', 'model TEXT', 'result TEXT', 'created_by TEXT', 'steps INTEGER NOT NULL DEFAULT 0']) {
+            try { await this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch { /* exists */ }
         }
+        try { await this.db.exec('ALTER TABLE memories ADD COLUMN embedding TEXT'); } catch { /* exists */ }
 
         console.log('[MemoryStore] SQLite initialized at', dbPath);
     }
 
-    // --- Embedding Generation ---
-
-    private async generateEmbedding(text: string): Promise<number[] | null> {
-        try {
-            const res = await fetch(`${this.ollamaUrl}/api/embeddings`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ model: 'llama3.2:latest', prompt: text })
-            });
-            const data = await res.json();
-            return data.embedding || null;
-        } catch {
-            return null;
-        }
-    }
-
-    // --- Memory Operations ---
+    // --- Memories ---
 
     async saveMemory(agentId: string, entry: MemoryEntry, sessionId?: string): Promise<void> {
         if (!this.db) return;
-        // Generate embedding for semantic search (async, non-blocking)
-        let embeddingStr: string | null = null;
-        if (entry.importance >= 0.5) {
-            const embedding = await this.generateEmbedding(entry.content);
-            if (embedding) embeddingStr = JSON.stringify(embedding);
-        }
         await this.db.run(
-            'INSERT INTO memories (agent_id, content, type, timestamp, importance, embedding, session_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [agentId, entry.content, entry.type, entry.timestamp, entry.importance, embeddingStr, sessionId || null]
+            'INSERT INTO memories (agent_id, content, type, timestamp, importance, session_id) VALUES (?, ?, ?, ?, ?, ?)',
+            [agentId, entry.content, entry.type, entry.timestamp, entry.importance, sessionId || null]
         );
     }
 
-    async saveMemories(agentId: string, entries: MemoryEntry[], sessionId?: string): Promise<void> {
-        for (const entry of entries) {
-            await this.saveMemory(agentId, entry, sessionId);
-        }
-    }
-
-    async loadMemories(agentId: string, limit: number = 20): Promise<MemoryEntry[]> {
+    /** Latest N raw memories, oldest first. */
+    async loadRecentMemories(agentId: string, limit: number): Promise<MemoryEntry[]> {
         if (!this.db) return [];
         const rows = await this.db.all(
-            'SELECT content, type, timestamp, importance FROM memories WHERE agent_id = ? ORDER BY importance DESC, created_at DESC LIMIT ?',
+            'SELECT content, type, timestamp, importance FROM memories WHERE agent_id = ? ORDER BY id DESC LIMIT ?',
             [agentId, limit]
         );
-        return rows.map((r: any) => ({
-            content: r.content,
-            type: r.type,
-            timestamp: r.timestamp,
-            importance: r.importance
-        }));
+        return rows.reverse().map((r: any) => ({ content: r.content, type: r.type, timestamp: r.timestamp, importance: r.importance }));
     }
 
-    async semanticSearch(agentId: string, query: string, topK: number = 5): Promise<MemoryEntry[]> {
+    async getSummary(agentId: string): Promise<{ summary: string; lastMemoryId: number }> {
+        if (!this.db) return { summary: '', lastMemoryId: 0 };
+        const row = await this.db.get('SELECT summary, last_memory_id FROM agent_summaries WHERE agent_id = ?', [agentId]);
+        return row ? { summary: row.summary, lastMemoryId: row.last_memory_id } : { summary: '', lastMemoryId: 0 };
+    }
+
+    /** Memories not yet folded into the summary. */
+    async getUnsummarised(agentId: string, afterId: number): Promise<Array<{ id: number; content: string; type: string }>> {
         if (!this.db) return [];
-        const queryEmbedding = await this.generateEmbedding(query);
-        if (!queryEmbedding) return this.loadMemories(agentId, topK); // Fallback to recency
-
-        const rows = await this.db.all(
-            'SELECT content, type, timestamp, importance, embedding FROM memories WHERE agent_id = ? AND embedding IS NOT NULL',
-            [agentId]
-        );
-
-        const scored = rows.map((r: any) => {
-            const emb = JSON.parse(r.embedding);
-            const score = cosineSimilarity(queryEmbedding, emb);
-            return { content: r.content, type: r.type, timestamp: r.timestamp, importance: r.importance, score };
-        }).sort((a, b) => b.score - a.score);
-
-        return scored.slice(0, topK).map(s => ({
-            content: s.content,
-            type: s.type,
-            timestamp: s.timestamp,
-            importance: s.importance
-        }));
+        return this.db.all('SELECT id, content, type FROM memories WHERE agent_id = ? AND id > ? ORDER BY id ASC', [agentId, afterId]);
     }
 
-    // --- Task Operations ---
+    async saveSummary(agentId: string, summary: string, lastMemoryId: number): Promise<void> {
+        if (!this.db) return;
+        await this.db.run(
+            `INSERT INTO agent_summaries (agent_id, summary, last_memory_id, updated_at) VALUES (?, ?, ?, datetime('now'))
+             ON CONFLICT(agent_id) DO UPDATE SET summary = excluded.summary, last_memory_id = excluded.last_memory_id, updated_at = excluded.updated_at`,
+            [agentId, summary, lastMemoryId]
+        );
+    }
 
-    async createTask(title: string, assignedTo?: string): Promise<number> {
+    // --- Tasks ---
+
+    async createTask(title: string, assignedTo: string | null, tier: string, createdBy: string | null): Promise<number> {
         if (!this.db) return -1;
         const result = await this.db.run(
-            'INSERT INTO tasks (title, assigned_to) VALUES (?, ?)',
-            [title, assignedTo || null]
+            "INSERT INTO tasks (title, assigned_to, status, tier, created_by) VALUES (?, ?, 'in_progress', ?, ?)",
+            [title, assignedTo, tier, createdBy]
         );
         return result.lastID || -1;
     }
 
-    async getTasks(): Promise<any[]> {
+    async getTask(id: number): Promise<TaskRow | undefined> {
+        if (!this.db) return undefined;
+        return this.db.get('SELECT * FROM tasks WHERE id = ?', [id]);
+    }
+
+    async getTasks(): Promise<TaskRow[]> {
         if (!this.db) return [];
-        return this.db.all('SELECT * FROM tasks ORDER BY created_at DESC LIMIT 50');
+        return this.db.all('SELECT * FROM tasks ORDER BY id DESC LIMIT 50');
     }
 
-    async assignTask(taskId: number, agentId: string): Promise<void> {
+    /** Open tasks per agent (oldest first) so work resumes after a restart. */
+    async getOpenTasks(): Promise<TaskRow[]> {
+        if (!this.db) return [];
+        return this.db.all("SELECT * FROM tasks WHERE status IN ('pending','in_progress') AND assigned_to IS NOT NULL ORDER BY id ASC");
+    }
+
+    async incrementTaskSteps(id: number, model: string): Promise<number> {
+        if (!this.db) return 0;
+        await this.db.run('UPDATE tasks SET steps = steps + 1, model = ? WHERE id = ?', [model, id]);
+        const row = await this.db.get('SELECT steps FROM tasks WHERE id = ?', [id]);
+        return row?.steps || 0;
+    }
+
+    async finishTask(id: number, status: 'completed' | 'blocked', result: string): Promise<void> {
         if (!this.db) return;
-        await this.db.run('UPDATE tasks SET assigned_to = ?, status = ? WHERE id = ?', [agentId, 'in_progress', taskId]);
+        await this.db.run(
+            "UPDATE tasks SET status = ?, result = ?, completed_at = datetime('now') WHERE id = ?",
+            [status, result, id]
+        );
     }
 
-    async completeTask(taskId: number): Promise<void> {
-        if (!this.db) return;
-        await this.db.run("UPDATE tasks SET status = 'completed', completed_at = datetime('now') WHERE id = ?", [taskId]);
-    }
-
-    // --- Layout Operations ---
+    // --- Layout ---
 
     async saveLayout(name: string, layoutJson: string): Promise<void> {
         if (!this.db) return;
