@@ -61,8 +61,7 @@ export class OfficeScene extends Phaser.Scene {
 
     create() {
         try {
-            console.log("Phaser create() started");
-            this.statusText = this.add.text(10, 10, 'Colyseus Sync: Connecting...', { color: '#ffffaa', fontSize: '14px' });
+            console.log("Phaser create() started");            this.statusText = this.add.text(10, 10, 'Colyseus Sync: Connecting...', { color: '#ffffaa', fontSize: '14px' });
             this.statusText.setScrollFactor(0);
             this.statusText.setDepth(100);
 
@@ -465,7 +464,7 @@ export class OfficeScene extends Phaser.Scene {
             // Click-and-drag panning. Only starts on empty space, so clicks on agents and layout items still work;
             // React panels are DOM elements above the canvas and never reach Phaser.
             this.input.on('pointerdown', (pointer: Phaser.Input.Pointer, over: Phaser.GameObjects.GameObject[]) => {
-                if (this.layoutEditMode || over.length > 0 || !pointer.leftButtonDown()) return;
+                if (this.layoutEditMode || over.length > 0 || pointer.button !== 0) return; // left button only
                 const cam = this.cameras.main;
                 this.panStart = { x: pointer.x, y: pointer.y, scrollX: cam.scrollX, scrollY: cam.scrollY, moved: false };
             });
@@ -513,6 +512,12 @@ export class OfficeScene extends Phaser.Scene {
                 const playerDir = toPlayerDirection(event);
                 if (playerDir) {
                     this.heldPlayerKeys.add(playerDir);
+                    // A quick tap can be released before the next frame; step once immediately.
+                    if (!event.repeat && this.room) {
+                        this.room.send('player-move', { dir: playerDir });
+                        this.lastPlayerSend = Date.now();
+                        if (this.playerSprite) { this.followTarget = this.playerSprite; this.cinematicReleaseAt = 0; }
+                    }
                     event.preventDefault();
                     return;
                 }
@@ -788,11 +793,8 @@ export class OfficeScene extends Phaser.Scene {
             cam.scrollX += (targetX - cam.scrollX) * 0.08;
             cam.scrollY += (targetY - cam.scrollY) * 0.08;
         }
-        const cam = this.cameras.main;
-        const maxScrollX = Math.max(0, this.gridSize - cam.width / cam.zoom);
-        const maxScrollY = Math.max(0, this.gridSize - cam.height / cam.zoom);
-        cam.scrollX = Phaser.Math.Clamp(cam.scrollX, 0, maxScrollX);
-        cam.scrollY = Phaser.Math.Clamp(cam.scrollY, 0, maxScrollY);
+        // Clamping is handled by cameras.main.setBounds(), which accounts for zoom. A manual [0, max] clamp here
+        // pinned the camera to one edge at zoom 2 (Phaser scroll coords are offset when zoomed) and undid any pan.
     }
 
     private focusAgentTemporarily(agentId: string) {

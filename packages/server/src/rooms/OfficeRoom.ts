@@ -186,7 +186,7 @@ export class OfficeRoom extends Room<OfficeState> {
             const delta: Record<string, [number, number]> = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
             if (!st || !delta[dir]) return;
             const now = Date.now();
-            if (now - this.lastPlayerMove < 70) return; // simple rate limit
+            if (now - this.lastPlayerMove < 40) return; // simple rate limit
             this.lastPlayerMove = now;
             st.x = Math.max(2, Math.min(36, st.x + delta[dir][0]));
             st.y = Math.max(2, Math.min(36, st.y + delta[dir][1]));
