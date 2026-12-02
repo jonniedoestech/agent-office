@@ -392,17 +392,23 @@ export function drawOffice(scene: Phaser.Scene): void {
         if (room.id === 'office') { lx = (room.area.x + 1) * T; ly = room.area.y * T + 2; }
         if (room.id === 'pantry') ly = room.area.y * T + 18;
         scene.add.text(lx, ly, text, {
-            fontFamily: 'monospace', fontSize: '10px', color: '#a5f3fc',
-            backgroundColor: 'rgba(11,14,19,0.55)', padding: { x: 2, y: 1 },
+            fontFamily: 'monospace', fontSize: '9px', fontStyle: 'bold', color: '#f2f5fa',
+            backgroundColor: '#0f141ccc', padding: { x: 3, y: 1 }, resolution: 3,
         }).setDepth(1);
     }
 
-    // small furniture labels
+    // small furniture labels (light text on a dark plate: readable on any floor)
     for (const f of L.furniture) {
         if (!f.label) continue;
         const p = px(f);
-        scene.add.text(p.x + p.w / 2, p.y - 1, f.label, {
-            fontFamily: 'monospace', fontSize: '7px', color: '#e2e8f0',
-        }).setOrigin(0.5, 1).setDepth(1).setAlpha(0.8);
+        const cx = p.x + p.w / 2;
+        // if the label above would sit on a doorway, put it below the furniture instead
+        const onDoor = L.doors.some(d =>
+            cx >= d.x * T && cx <= (d.x + d.w) * T && Math.abs(p.y - d.y * T) < T);
+        const t = scene.add.text(cx, onDoor ? p.y + p.h + 1 : p.y - 1, f.label, {
+            fontFamily: 'monospace', fontSize: '7px', color: '#f2f5fa',
+            backgroundColor: '#141a24dd', padding: { x: 2, y: 1 }, resolution: 3,
+        });
+        t.setOrigin(0.5, onDoor ? 0 : 1).setDepth(1);
     }
 }
