@@ -394,7 +394,7 @@ export function drawOffice(scene: Phaser.Scene): void {
         scene.add.text(lx, ly, text, {
             fontFamily: 'monospace', fontSize: '9px', fontStyle: 'bold', color: '#f2f5fa',
             backgroundColor: '#0f141ccc', padding: { x: 3, y: 1 }, resolution: 3,
-        }).setDepth(1);
+        }).setDepth(2); // room titles stay above furniture labels
     }
 
     // small furniture labels (light text on a dark plate: readable on any floor)
@@ -404,7 +404,9 @@ export function drawOffice(scene: Phaser.Scene): void {
         const cx = p.x + p.w / 2;
         // if the label above would sit on a doorway, put it below the furniture instead
         const onDoor = L.doors.some(d =>
-            cx >= d.x * T && cx <= (d.x + d.w) * T && Math.abs(p.y - d.y * T) < T);
+            cx >= d.x * T && cx <= (d.x + d.w) * T && Math.abs(p.y - d.y * T) < T)
+            // ...or against the top wall, where the room title sits: label below so it never covers the title
+            || L.rooms.some(r => r.id !== 'office' && f.y <= r.area.y + 1 && f.x >= r.area.x && f.x < r.area.x + r.area.w);
         const t = scene.add.text(cx, onDoor ? p.y + p.h + 1 : p.y - 1, f.label, {
             fontFamily: 'monospace', fontSize: '7px', color: '#f2f5fa',
             backgroundColor: '#141a24dd', padding: { x: 2, y: 1 }, resolution: 3,
