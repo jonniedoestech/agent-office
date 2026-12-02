@@ -8,6 +8,7 @@ interface OfficeStatus {
     resetAt: string | null;
     simulated?: boolean;
     sleeping?: boolean;
+    rosterError?: string | null;
 }
 
 export function OfficeStatusBanner() {
@@ -28,6 +29,17 @@ export function OfficeStatusBanner() {
         return () => clearInterval(checkRoom);
     }, []);
 
+    if (status?.rosterError) {
+        return (
+            <div role="alert" style={{
+                position: 'fixed', top: 12, left: '50%', transform: 'translateX(-50%)', zIndex: 51, maxWidth: 560,
+                width: 'calc(100% - 32px)', boxSizing: 'border-box', backgroundColor: 'rgba(60,10,10,0.96)',
+                border: '2px solid #e74c3c', borderRadius: 10, padding: '10px 14px', color: 'white', fontSize: '12px'
+            }}>
+                <b style={{ color: '#ff7675' }}>Agents could not be loaded.</b> {status.rosterError} Check config/claude.config.json and the server window, then restart the server.
+            </div>
+        );
+    }
     if (!status || !status.paused) return null;
 
     const limit = status.reason === 'usage_limit';

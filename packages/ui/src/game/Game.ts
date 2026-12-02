@@ -4,6 +4,7 @@ import { OfficeState, AgentState } from './schema';
 import { eventBus } from '../events';
 import { drawOffice, drawBunkBeds, BLANKETS } from './drawOffice';
 import { OFFICE_LAYOUT, BUNK_SLOTS, bedAt } from '../../../core/src/office/OfficeLayout';
+import { OFFICE_PROTOCOL } from '../../../core/src/protocol';
 
 /** Map text is rendered at 3x so it stays crisp when the camera zooms in. */
 const TEXT_RES = 3;
@@ -47,6 +48,22 @@ interface CharView {
 }
 
 let activeRoom: Colyseus.Room<OfficeState> | undefined;
+
+/**
+ * Connection health for the banner: 'ok', 'failed' (could not join), 'disconnected' (server went away: the page
+ * reloads itself when it is back) or 'outdated' (the running server is an older version than this page).
+ */
+export type ConnectionState = { state: 'connecting' | 'ok' | 'failed' | 'disconnected' | 'outdated'; detail?: string };
+let connection: ConnectionState = { state: 'connecting' };
+export function getConnectionState(): ConnectionState { return connection; }
+function setConnection(next: ConnectionState) {
+    connection = next;
+    eventBus.dispatchEvent(new CustomEvent('connection-status', { detail: next }));
+}
+/** HTTP address of the office server, derived from its WebSocket address (for "is it back?" checks). */
+export function serverHttpUrl(): string {
+    return resolveWsEndpoint().replace(/^ws(s?):/, 'http$1:');
+}
 
 export function getColyseusRoom() {
     return activeRoom;
@@ -302,6 +319,22 @@ export class OfficeScene extends Phaser.Scene {
             this.statusText.setText(`Colyseus Sync: Connecting to ${wsEndpoint}...`).setColor('#ffffaa');
             const client = new Colyseus.Client(wsEndpoint);
             this.room = await client.joinOrCreate('office');
+            // Version check: a current server answers with server-info right after the join.
+            let gotInfo = false;
+            this.room.onMessage('server-info', (info: { protocol?: number }) => {
+                gotInfo = true;
+                if (info?.protocol !== OFFICE_PROTOCOL) setConnection({ state: 'outdated', detail: `server protocol ${info?.protocol ?? 'unknown'}, page ${OFFICE_PROTOCOL}` });
+                else if (connection.state !== 'outdated') setConnection({ state: 'ok' });
+            });
+            setTimeout(() => {
+                if (!gotInfo && this.room?.connection.isOpen) setConnection({ state: 'outdated', detail: 'the server did not report its version' });
+            }, 5000);
+            this.room.onLeave((code: number) => {
+                // 4002 = the server closed us with an error (an older server rejects messages it does not know).
+                if (code === 4002 || connection.state === 'outdated') setConnection({ state: 'outdated', detail: `closed by the server (code ${code})` });
+                else setConnection({ state: 'disconnected', detail: `code ${code}` });
+                this.statusText.setText('Colyseus Sync: Disconnected').setColor('#ffaaaa');
+            });
 
             console.log("Room joined successfully!", this.room.sessionId);
             this.statusText.setText('Colyseus Sync: Connected (Waiting for state...)').setColor('#aaffaa');
@@ -588,6 +621,7 @@ export class OfficeScene extends Phaser.Scene {
             console.error(e);
             const wsEndpoint = resolveWsEndpoint();
             this.statusText.setText(`Colyseus Sync: Failed (${wsEndpoint})`).setColor('#ffaaaa');
+            setConnection({ state: 'failed', detail: `${wsEndpoint}: ${String((e as any)?.message || e).slice(0, 120)}` });
         }
     }
 
