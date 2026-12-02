@@ -110,8 +110,7 @@ export class OfficeScene extends Phaser.Scene {
             console.log("Animations created: ", hasAnims);
 
             const gridSize = this.gridSize;
-            drawOffice(this);
-            this.tooltip = this.add.text(0, 0, '', {
+            drawOffice(this);            this.tooltip = this.add.text(0, 0, '', {
                 fontSize: '7px', color: '#ffffff', backgroundColor: '#0d1118f2', padding: { x: 4, y: 3 },
                 wordWrap: { width: 170, useAdvancedWrap: true }, resolution: TEXT_RES,
             }).setOrigin(0.5, 1).setDepth(50).setVisible(false); // walls, doors, rooms and furniture come from core/office/OfficeLayout (same data the server walks on)
@@ -119,7 +118,9 @@ export class OfficeScene extends Phaser.Scene {
             this.cameras.main.setBackgroundColor('#16213e');
             this.cameras.main.setZoom(this.fitZoom());
             this.cameras.main.centerOn(gridSize / 2, gridSize / 2);
-            this.scale.on('resize', () => {
+            this.scale.on('resize', (gameSize: Phaser.Structs.Size) => {
+                // Keep the camera exactly the size of the canvas (it could lag behind and leave an empty strip).
+                this.cameras.main.setSize(gameSize.width, gameSize.height);
                 if (!this.userZoomed) this.cameras.main.setZoom(this.fitZoom());
                 this.cameras.main.centerOn(gridSize / 2, gridSize / 2);
             });

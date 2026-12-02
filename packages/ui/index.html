@@ -6,8 +6,8 @@
     <title>AgentOffice</title>
     <style>
       body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #1a1a2e; color: #fff; font-family: 'Inter', sans-serif; }
-      #phaser-container { position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 1; }
-      #ui-root { position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 2; pointer-events: none; }
+      #phaser-container { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 1; } /* fixed: the map never scrolls away with the page */
+      #ui-root { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 2; pointer-events: none; }
       /* Allow clicks to pass through empty UI space to Phaser */
       #ui-root > * { pointer-events: auto; }
       input, select, textarea { color-scheme: dark; background-color: #1a1a3e; color: #f0f0f0; }
