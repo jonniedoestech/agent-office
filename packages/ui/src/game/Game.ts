@@ -13,6 +13,32 @@ const DEPTH_CHAR = 10;
 const DEPTH_SPEAKING = 20;
 const clip = (t: string, n: number) => (t.length > n ? t.slice(0, n - 1).trimEnd() + '…' : t);
 
+// ─── Character sprite sheet (16x32 frames, 7 per row) and walking ───
+type Facing = 'down' | 'up' | 'right' | 'left';
+const SHEET_COLS = 7;
+const SHEET_ROW: Record<'down' | 'up' | 'right', number> = { down: 0, up: 1, right: 2 };
+const SPRITE_Y = -8;               // sprite centre above the container (feet on the tile's bottom edge)
+const AGENT_STEP_MS = 500;         // server moves agents one tile every 5 ticks of 100 ms
+const PLAYER_STEP_MS = 120;        // Jon steps about this often while an arrow key is held
+/** Pixel centre of a tile: characters stand in the middle of their tile, so they pass through doorways cleanly. */
+const tileCentre = (t: number) => t * 16 + 8;
+const rowFor = (f: Facing) => SHEET_ROW[f === 'left' ? 'right' : f];
+/** The standing frame (middle of the walk cycle) for a facing. */
+const standFrame = (f: Facing) => rowFor(f) * SHEET_COLS + 1;
+const facingOf = (d: string | undefined): Facing => (d === 'up' || d === 'left' || d === 'right' ? d : 'down');
+
+interface CharView {
+    container: Phaser.GameObjects.Container;
+    sprite: Phaser.GameObjects.Sprite | Phaser.GameObjects.Rectangle;
+    charKey: string;
+    facing: Facing;
+    walking: boolean;
+    movingUntil: number;   // walking stops (and the pose resets) once this passes without a new step
+    lastStepAt: number;
+    stepMs: number;
+    tween?: Phaser.Tweens.Tween;
+}
+
 let activeRoom: Colyseus.Room<OfficeState> | undefined;
 
 export function getColyseusRoom() {
@@ -44,6 +70,7 @@ export class OfficeScene extends Phaser.Scene {
     private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
     private room?: Colyseus.Room;
     private agentSprites: Map<string, Phaser.GameObjects.Container> = new Map();
+    private chars: Map<string, CharView> = new Map();
     private statusText!: Phaser.GameObjects.Text;
     private followTarget: Phaser.GameObjects.Container | null = null;
     private cinematicMode = true;
@@ -77,37 +104,26 @@ export class OfficeScene extends Phaser.Scene {
 
     create() {
         try {
-            console.log("Phaser create() started");            this.statusText = this.add.text(10, 10, 'Colyseus Sync: Connecting...', { color: '#ffffaa', fontSize: '14px' });
+            console.log("Phaser create() started");
+            if (location.hostname === "localhost") (window as any).__officeScene = this; // local debugging handle (read-only checks)
+            this.statusText = this.add.text(10, 10, 'Colyseus Sync: Connecting...', { color: '#ffffaa', fontSize: '14px' });
             this.statusText.setScrollFactor(0);
             this.statusText.setDepth(100);
 
-            let hasAnims = false;
-
-            // Create animations for character 0
-            if (this.textures.exists('char_0')) {
-                const anims = this.anims;
-                anims.create({ key: 'char_0-walk-down', frames: anims.generateFrameNumbers('char_0', { start: 0, end: 2 }), frameRate: 8, repeat: -1 });
-                anims.create({ key: 'char_0-walk-up', frames: anims.generateFrameNumbers('char_0', { start: 7, end: 9 }), frameRate: 8, repeat: -1 });
-                anims.create({ key: 'char_0-walk-right', frames: anims.generateFrameNumbers('char_0', { start: 14, end: 16 }), frameRate: 8, repeat: -1 });
-                hasAnims = true;
-            }
-            // Create animations for character 1
-            if (this.textures.exists('char_1')) {
-                const anims = this.anims;
-                anims.create({ key: 'char_1-walk-down', frames: anims.generateFrameNumbers('char_1', { start: 0, end: 2 }), frameRate: 8, repeat: -1 });
-                anims.create({ key: 'char_1-walk-up', frames: anims.generateFrameNumbers('char_1', { start: 7, end: 9 }), frameRate: 8, repeat: -1 });
-                anims.create({ key: 'char_1-walk-right', frames: anims.generateFrameNumbers('char_1', { start: 14, end: 16 }), frameRate: 8, repeat: -1 });
-            }
-
-            for (let i = 2; i < 6; i++) {
+            // Walk cycles. Each sheet row (down / up / right) is: stride A, standing, stride B, then typing/reading frames.
+            // A full step is A -> standing -> B -> standing, so the legs alternate; left = right row mirrored.
+            for (let i = 0; i < 6; i++) {
                 const key = `char_${i}`;
                 if (!this.textures.exists(key)) continue;
-                this.anims.create({ key: `${key}-walk-down`, frames: this.anims.generateFrameNumbers(key, { start: 0, end: 2 }), frameRate: 8, repeat: -1 });
-                this.anims.create({ key: `${key}-walk-up`, frames: this.anims.generateFrameNumbers(key, { start: 7, end: 9 }), frameRate: 8, repeat: -1 });
-                this.anims.create({ key: `${key}-walk-right`, frames: this.anims.generateFrameNumbers(key, { start: 14, end: 16 }), frameRate: 8, repeat: -1 });
+                for (const [dir, row] of Object.entries(SHEET_ROW)) {
+                    const b = row * SHEET_COLS;
+                    this.anims.create({
+                        key: `${key}-walk-${dir}`,
+                        frames: this.anims.generateFrameNumbers(key, { frames: [b, b + 1, b + 2, b + 1] }),
+                        frameRate: 8, repeat: -1,
+                    });
+                }
             }
-
-            console.log("Animations created: ", hasAnims);
 
             const gridSize = this.gridSize;
             drawOffice(this);            this.tooltip = this.add.text(0, 0, '', {
@@ -307,9 +323,9 @@ export class OfficeScene extends Phaser.Scene {
                     // If this character was already drawn (entry re-sent), remove the old one so labels never stack.
                     const previous = this.agentSprites.get(sessionId);
                     if (previous) { previous.destroy(); this.visibleBubbles.delete(sessionId); this.bubbleWaiters.delete(sessionId); }
-                    const container = this.add.container(agent.x * 16, agent.y * 16);
+                    const container = this.add.container(tileCentre(agent.x), tileCentre(agent.y));
 
-                    let sprite;
+                    let sprite: Phaser.GameObjects.Sprite | Phaser.GameObjects.Rectangle;
                     const isPlayer = agent.model === 'player';
                     let charKey = 'char_0';
                     if (isPlayer) charKey = 'char_5';
@@ -321,10 +337,21 @@ export class OfficeScene extends Phaser.Scene {
                     if (isPlayer) this.playerSprite = undefined;
 
                     if (this.textures.exists(charKey)) {
-                        sprite = this.add.sprite(0, -8, charKey, 0);
+                        sprite = this.add.sprite(0, SPRITE_Y, charKey, standFrame(facingOf(agent.direction)));
+                        const s = sprite;
+                        // Subtle body bob: 1 px up on the "passing" (standing) frame of the stride, down on the stride frames.
+                        s.on(Phaser.Animations.Events.ANIMATION_UPDATE, (_a: unknown, frame: Phaser.Animations.AnimationFrame) => {
+                            s.y = SPRITE_Y - (Number(frame.textureFrame) % SHEET_COLS === 1 ? 1 : 0);
+                        });
+                        if (agent.direction === 'left') s.setFlipX(true);
                     } else {
-                        sprite = this.add.rectangle(0, -8, 16, 32, 0x3a86ff);
+                        sprite = this.add.rectangle(0, SPRITE_Y, 16, 32, 0x3a86ff);
                     }
+                    const view: CharView = {
+                        container, sprite, charKey, facing: facingOf(agent.direction), walking: false,
+                        movingUntil: 0, lastStepAt: 0, stepMs: isPlayer ? PLAYER_STEP_MS : AGENT_STEP_MS,
+                    };
+                    this.chars.set(sessionId, view);
 
                     // Speech bubble: what the character SAYS (never internal reasoning). One object, updated in place.
                     const speech = this.add.text(0, -30, '', {
@@ -446,26 +473,12 @@ export class OfficeScene extends Phaser.Scene {
                         if (label.text !== shownName) label.setText(shownName);
                         const act = (agent as any).activity || '';
                         if (act !== lastActivity) { lastActivity = act; activityLabel.setText(clip(act, 24)); activityLabel.setVisible(!!act); }
-                        this.tweens.add({
-                            targets: container,
-                            x: agent.x * 16,
-                            y: agent.y * 16,
-                            duration: 100,
-                            onComplete: () => {
-                                if (sprite.type === 'Sprite') {
-                                    (sprite as Phaser.GameObjects.Sprite).stop();
-                                }
-                            }
-                        });
 
-                        // Walk animation
-                        if (sprite.type === 'Sprite') {
-                            const s = sprite as Phaser.GameObjects.Sprite;
-                            if (agent.x > prevX) { s.play(`${charKey}-walk-right`, true); s.setFlipX(false); }
-                            else if (agent.x < prevX) { s.play(`${charKey}-walk-right`, true); s.setFlipX(true); }
-                            else if (agent.y > prevY) { s.play(`${charKey}-walk-down`, true); }
-                            else if (agent.y < prevY) { s.play(`${charKey}-walk-up`, true); }
-                            else { s.stop(); }
+                        // Movement drives the walk: only an actual tile change starts or continues the stride.
+                        if (agent.x !== prevX || agent.y !== prevY) this.onCharStep(view, prevX, prevY, agent.x, agent.y);
+                        else if (!view.walking && facingOf(agent.direction) !== view.facing) {
+                            view.facing = facingOf(agent.direction); // e.g. turned to face the desk after sitting down
+                            this.setIdlePose(view);
                         }
 
                         // Emote: only when the action changes, with a single timer
@@ -523,6 +536,7 @@ export class OfficeScene extends Phaser.Scene {
                         sprite.destroy();
                         this.agentSprites.delete(sessionId);
                     }
+                    this.chars.delete(sessionId);
                     this.visibleBubbles.delete(sessionId);
                     this.bubbleWaiters.delete(sessionId);
                 });
@@ -535,7 +549,58 @@ export class OfficeScene extends Phaser.Scene {
         }
     }
 
+    /** A character moved from one tile to another: glide there over the measured step time while the legs walk. */
+    private onCharStep(v: CharView, fromX: number, fromY: number, toX: number, toY: number) {
+        const now = Date.now();
+        const dx = toX - fromX, dy = toY - fromY;
+        v.tween?.stop();
+        v.tween = undefined;
+        if (Math.abs(dx) + Math.abs(dy) !== 1) {
+            // Not a walking step (reset, un-stick, hop into bed): place directly, no stride.
+            v.container.setPosition(tileCentre(toX), tileCentre(toY));
+            v.lastStepAt = 0;
+            this.stopWalking(v);
+            return;
+        }
+        // Step time follows the real pace of updates (agents ~500 ms, Jon ~110 ms while a key is held).
+        const since = now - v.lastStepAt;
+        if (v.lastStepAt && since < 800) v.stepMs = Phaser.Math.Clamp(since, 80, 600);
+        v.lastStepAt = now;
+        v.facing = dx > 0 ? 'right' : dx < 0 ? 'left' : dy > 0 ? 'down' : 'up';
+        v.tween = this.tweens.add({ targets: v.container, x: tileCentre(toX), y: tileCentre(toY), duration: v.stepMs, ease: 'Linear' });
+        // Keep walking a little past the glide so consecutive steps join into one continuous stride.
+        v.movingUntil = now + v.stepMs + 90;
+        if (v.sprite instanceof Phaser.GameObjects.Sprite) {
+            const s = v.sprite;
+            s.setFlipX(v.facing === 'left');
+            const key = `${v.charKey}-walk-${v.facing === 'left' ? 'right' : v.facing}`;
+            if (s.anims.currentAnim?.key !== key || !s.anims.isPlaying) { s.play(key); s.y = SPRITE_Y; }
+            s.anims.timeScale = Phaser.Math.Clamp(AGENT_STEP_MS / v.stepMs, 0.8, 3); // 8 fps cycle = one stride per tile at agent pace
+        }
+        v.walking = true;
+    }
+
+    private stopWalking(v: CharView) {
+        v.walking = false;
+        v.movingUntil = 0;
+        this.setIdlePose(v);
+    }
+
+    /** Neutral pose: standing frame for the current facing, no bob. Never animates while idle. */
+    private setIdlePose(v: CharView) {
+        if (v.sprite instanceof Phaser.GameObjects.Sprite) {
+            v.sprite.stop();
+            v.sprite.setFlipX(v.facing === 'left');
+            v.sprite.setFrame(standFrame(v.facing));
+        }
+        v.sprite.y = SPRITE_Y;
+    }
+
     update() {
+        const nowMs = Date.now();
+        for (const v of this.chars.values()) {
+            if (v.walking && nowMs > v.movingUntil) this.stopWalking(v);
+        }
         if (this.bubbleWaiters.size && Date.now() - this.lastBubbleRetry > 400) {
             this.lastBubbleRetry = Date.now();
             for (const retry of [...this.bubbleWaiters.values()]) retry();

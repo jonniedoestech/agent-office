@@ -446,7 +446,11 @@ export class OfficeRoom extends Room<OfficeState> {
         }
         const goal = this.goalFor(id, st);
         const goalTile = nearestWalkable(goal.tile[0], goal.tile[1]);
-        if (st.x === goalTile[0] && st.y === goalTile[1]) { this.stuckTicks.set(id, 0); this.paths.delete(id); return; }
+        if (st.x === goalTile[0] && st.y === goalTile[1]) {
+            this.stuckTicks.set(id, 0); this.paths.delete(id);
+            if (goal.key === 'seat' && st.direction !== 'up') st.direction = 'up'; // seated: face the desk (above the chair)
+            return;
+        }
         let p = this.paths.get(id);
         if (!p || p.goal !== goal.key || p.steps.length === 0) {
             const steps = findPath([st.x, st.y], goalTile);
