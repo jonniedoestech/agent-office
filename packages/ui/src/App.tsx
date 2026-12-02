@@ -4,6 +4,7 @@ import { TaskBoard } from './components/TaskBoard';
 import { AgentEditor } from './components/AgentEditor';
 import { SystemLog } from './components/SystemLog';
 import { AgentPulseBoard } from './components/AgentPulseBoard';
+import { OfficeStatusBanner } from './components/OfficeStatusBanner';
 
 export function App() {
     return (
@@ -17,6 +18,7 @@ export function App() {
             <AgentEditor />
             <SystemLog />
             <AgentPulseBoard />
+            <OfficeStatusBanner />
         </>
     );
 }

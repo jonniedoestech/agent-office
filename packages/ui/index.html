@@ -10,6 +10,9 @@
       #ui-root { position: absolute; top: 0; left: 0; right: 0; bottom: 0; z-index: 2; pointer-events: none; }
       /* Allow clicks to pass through empty UI space to Phaser */
       #ui-root > * { pointer-events: auto; }
+      input, select, textarea { color-scheme: dark; background-color: #1a1a3e; color: #f0f0f0; }
+      select option, select optgroup { background-color: #1a1a3e; color: #f0f0f0; }
+      select:disabled, input:disabled, textarea:disabled { opacity: 0.6; color: #f0f0f0; }
     </style>
   </head>
   <body>

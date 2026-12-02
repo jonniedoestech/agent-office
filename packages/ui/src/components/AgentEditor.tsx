@@ -10,11 +10,12 @@ interface RosterEntry {
     reportsTo?: string | null;
     head?: boolean;
     manager?: boolean;
+    webSearch?: boolean;
 }
 
 /** Exactly 10 generic roles. Picking one pre-fills role + purpose; both stay editable. */
-export const ROLE_SUGGESTIONS: Array<{ role: string; purpose: string }> = [
-    { role: 'Researcher', purpose: 'You research topics, compare sources and report concise, well-structured findings.' },
+export const ROLE_SUGGESTIONS: Array<{ role: string; purpose: string; web?: boolean }> = [
+    { role: 'Researcher', purpose: 'You research topics, compare sources and report concise, well-structured findings.', web: true },
     { role: 'HR', purpose: 'You handle hiring plans, onboarding, policies and team wellbeing questions.' },
     { role: 'Engineer', purpose: 'You write concise technical answers, specs and code snippets for assigned tasks.' },
     { role: 'Designer', purpose: 'You propose UI/UX ideas, layouts and visual direction, explained briefly.' },
@@ -34,7 +35,7 @@ const inputStyle: React.CSSProperties = {
     border: '1px solid rgba(108,92,231,0.4)', borderRadius: 6, fontSize: '11px'
 };
 
-const emptyForm = { id: '', name: '', role: '', brief: '', tier: 'haiku', reportsTo: '' };
+const emptyForm = { id: '', name: '', role: '', brief: '', tier: 'haiku', reportsTo: '', webSearch: false };
 
 export function AgentEditor() {
     const [roster, setRoster] = useState<RosterEntry[]>([]);
@@ -59,7 +60,7 @@ export function AgentEditor() {
 
     const edit = (a: RosterEntry) => {
         setStatus('');
-        setForm({ id: a.id, name: a.name, role: a.role, brief: a.brief || '', tier: a.tier, reportsTo: a.reportsTo || '' });
+        setForm({ id: a.id, name: a.name, role: a.role, brief: a.brief || '', tier: a.tier, reportsTo: a.reportsTo || '', webSearch: !!a.webSearch });
     };
     const create = () => {
         setStatus('');
@@ -68,7 +69,7 @@ export function AgentEditor() {
     };
     const pickRole = (role: string) => {
         const s = ROLE_SUGGESTIONS.find(r => r.role === role);
-        if (s && form) setForm({ ...form, role: s.role, brief: s.purpose });
+        if (s && form) setForm({ ...form, role: s.role, brief: s.purpose, webSearch: !!s.web });
     };
     const save = (e: React.FormEvent) => {
         e.preventDefault();
@@ -78,7 +79,7 @@ export function AgentEditor() {
         setStatus('Saving...');
         room.send('agent-save', {
             id: form.id || undefined, name: form.name, role: form.role, brief: form.brief,
-            tier: form.tier, reportsTo: form.reportsTo || undefined
+            tier: form.tier, reportsTo: form.reportsTo || undefined, webSearch: form.webSearch
         });
     };
 
@@ -102,7 +103,7 @@ export function AgentEditor() {
                     {roster.map(a => (
                         <div key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '5px 6px', marginBottom: 4, borderRadius: 6, backgroundColor: 'rgba(255,255,255,0.05)', fontSize: '11px' }}>
                             <div style={{ flex: 1 }}>
-                                <b>{a.head ? '👑 ' : ''}{a.name}</b> <span style={{ color: '#aaa' }}>· {a.role}</span>
+                                <b>{a.head ? '👑 ' : ''}{a.name}{a.webSearch ? ' 🔎' : ''}</b> <span style={{ color: '#aaa' }}>· {a.role}</span>
                                 <div style={{ fontSize: '10px', color: '#888' }}>
                                     {a.tier}{a.reportsTo ? ` · reports to ${nameOf(a.reportsTo)}` : a.head ? ' · head of office' : ''}
                                 </div>
@@ -130,6 +131,11 @@ export function AgentEditor() {
                     <input aria-label="Agent role" style={inputStyle} value={form.role} maxLength={60} onChange={e => setForm({ ...form, role: e.target.value })} />
                     <label>Purpose</label>
                     <textarea aria-label="Agent purpose" style={{ ...inputStyle, height: 60, resize: 'vertical' }} value={form.brief} maxLength={600} onChange={e => setForm({ ...form, brief: e.target.value })} />
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                        <input type="checkbox" aria-label="Can search the web" checked={form.webSearch} onChange={e => setForm({ ...form, webSearch: e.target.checked })} />
+                        Can search the web
+                    </label>
+                    <div style={{ fontSize: '10px', color: '#aaa', marginBottom: 6 }}>Allows web search &amp; fetch only (no files or commands). Uses more tokens; lower step and budget caps apply.</div>
                     <div style={{ display: 'flex', gap: 6 }}>
                         <div style={{ flex: 1 }}>
                             <label>Model tier</label>

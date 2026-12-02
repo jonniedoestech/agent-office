@@ -15,6 +15,7 @@ export class AgentState extends Schema {
     declare momentum: number;
     declare model: string;
     declare steps: number;
+    declare activity: string;
 }
 
 type("string")(AgentState.prototype, "id");
@@ -31,6 +32,7 @@ type("number")(AgentState.prototype, "riskLevel");
 type("number")(AgentState.prototype, "momentum");
 type("string")(AgentState.prototype, "model");
 type("number")(AgentState.prototype, "steps");
+type("string")(AgentState.prototype, "activity");
 
 
 export class OfficeState extends Schema {
