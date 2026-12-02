@@ -416,7 +416,8 @@ export class OfficeRoom extends Room<OfficeState> {
         const row = await this.memoryStore.getTask(taskId);
         this.broadcast('task-update', { id: taskId, agentId, agentName: spec.name, task: title, status, tier: row?.tier, model: row?.model || model, result, createdBy });
         this.broadcast('chat', { sender: spec.name, text: `${status === 'completed' ? '✅' : '⛔'} #${taskId} "${title}" ${status}` });
-        await this.remember(agentId, `Task #${taskId} "${title}" ${status}: ${result.slice(0, 200)}`, 'task_result', 0.9);
+        const requester = createdBy ? this.agentSpecs.get(createdBy)?.name || createdBy : 'User';
+        await this.remember(agentId, `Task #${taskId} "${title}" for ${requester} ${status}: ${result.slice(0, 200)}`, 'task_result', 0.9);
         if (createdBy && this.coreAgents.has(createdBy)) {
             this.coreAgents.get(createdBy)!.receiveMessage({
                 from: spec.name, to: this.agentSpecs.get(createdBy)!.name,

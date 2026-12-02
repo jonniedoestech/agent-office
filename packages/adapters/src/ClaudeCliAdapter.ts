@@ -1,4 +1,7 @@
 import { spawn } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { InferenceAdapter, CompletionRequest, CompletionResponse } from '@agent-office/core';
 
 export interface ClaudeCliOptions {
@@ -45,6 +48,15 @@ export class ClaudeCliAdapter implements InferenceAdapter {
         // Keep a custom config dir if the user deliberately set one.
         if (src.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = src.CLAUDE_CONFIG_DIR;
         return env;
+    }
+
+    private static dir?: string;
+    static neutralDir(): string {
+        if (!ClaudeCliAdapter.dir) {
+            ClaudeCliAdapter.dir = path.join(os.tmpdir(), 'agent-office-claude');
+            fs.mkdirSync(ClaudeCliAdapter.dir, { recursive: true });
+        }
+        return ClaudeCliAdapter.dir;
     }
 
     private async acquire(): Promise<void> {
@@ -113,6 +125,8 @@ export class ClaudeCliAdapter implements InferenceAdapter {
         return new Promise((resolve, reject) => {
             // shell:false — claude is a native .exe on Windows, and avoiding the shell avoids quoting bugs.
             const child = spawn(this.bin, args, {
+                // Neutral cwd: the CLI always adds cwd/OS/git info to the prompt; keep project paths out of it.
+                cwd: ClaudeCliAdapter.neutralDir(),
                 env: ClaudeCliAdapter.cleanEnv(),
                 stdio: ['pipe', 'pipe', 'pipe'],
                 windowsHide: true,
