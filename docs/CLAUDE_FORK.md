@@ -29,7 +29,16 @@ npm start
 Using the UI:
 - **Task Board**: enter a task, pick an assignee (or Auto) and a tier (or Auto), then click Assign.
   Results, tier and model show per task. The footer shows calls, notional cost against the session budget, and calls per model.
-- **Chat**: `@Alice ...` or `@Bob ...` messages that agent directly.
+- **Chat**: `@Alice ...`, `@Bob ...` or `@Mr Lee ...` messages that agent directly.
+- **Agents panel** (top, click to expand): Edit any agent or "+ New agent". Set name, role, purpose, model tier and
+  who they report to. "Role suggestion" offers 10 roles that pre-fill role + purpose; both stay editable.
+  Changes apply to the running office at once and are saved in SQLite (`agent_profiles`).
+- **Mr Lee** is head of the office: top of the hierarchy, always on the highest configured tier, and gets
+  Auto-assigned opus-tier work. Every agent's prompt says who it reports to and who reports to it.
+- **Jon (you)**: move with the **arrow keys** (up/down/left/right). Jon is not an AI agent and makes no LLM calls.
+  Keys are ignored while a text field, text area or dropdown has focus.
+- **Camera**: drag empty floor with the left mouse button to pan, **WASD** to pan, mouse wheel to zoom.
+  Clicking an agent still selects and follows it.
 - WebGL is off by default (Canvas renderer). Add `?webgl=1` to the URL to opt back in.
 
 ## Configuration: `config/claude.config.json` (the only place to edit)
