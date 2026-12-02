@@ -751,7 +751,8 @@ export class OfficeRoom extends Room<OfficeState> {
     private idleAgents(): string[] {
         return [...this.coreAgents.keys()].filter(id =>
             !(this.taskQueues.get(id)?.length) && !(this.coreAgents.get(id)!.inbox.length) && !this.thinkingLocks.get(id)
-            && !this.activities.has(id) && (this.steps.get(id) || 0) < this.stepCap(id));
+            && !this.activities.has(id) && (this.steps.get(id) || 0) < this.stepCap(id)
+            && (this.sleepPhase.get(id) || 'ACTIVE') === 'ACTIVE'); // not while asleep or still walking back to the desk
     }
 
     private canSpendRoomCall(): boolean {
