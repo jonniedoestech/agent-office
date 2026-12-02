@@ -616,6 +616,10 @@ export function setupPhaser(parentId: string) {
 
     const game = new Phaser.Game(config);
 
+    // RESIZE mode alone did not grow the canvas when the window got bigger (office stayed top-left);
+    // resize explicitly so the scene's 'resize' handler can re-fit and re-centre the office.
+    window.addEventListener('resize', () => game.scale.resize(window.innerWidth, window.innerHeight));
+
     // When ANY input/textarea/select is focused, fully disable Phaser keyboard
     // When they blur, re-enable it
     document.addEventListener('focusin', (e) => {
