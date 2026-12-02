@@ -774,7 +774,7 @@ export class OfficeRoom extends Room<OfficeState> {
 
         const L = this.cfg.limits;
         if (this.usage.costUsd >= L.sessionBudgetUsd) {
-            this.setPaused('budget', `Session budget ${L.sessionBudgetUsd} reached. Office paused.`);
+            this.setPaused('budget', `Session budget $${L.sessionBudgetUsd} reached. Office paused.`);
             return;
         }
         const cap = this.stepCap(id);
@@ -800,7 +800,7 @@ export class OfficeRoom extends Room<OfficeState> {
         this.usage.costUsd += meta.costUsd;
         const m = this.usage.byModel[meta.model] || (this.usage.byModel[meta.model] = { calls: 0, inTok: 0, outTok: 0 });
         m.calls++; m.inTok += meta.inTok; m.outTok += meta.outTok;
-        console.log(`[LLM] ${who} ${purpose} tier=${tier} model=${meta.model} in=${meta.inTok} out=${meta.outTok} cost=${meta.costUsd.toFixed(4)} total=${this.usage.costUsd.toFixed(4)}${meta.toolTurns ? ` web=🔎x${meta.toolTurns}` : ''}`);
+        console.log(`[LLM] ${who} ${purpose} tier=${tier} model=${meta.model} in=${meta.inTok} out=${meta.outTok} cost=$${meta.costUsd.toFixed(4)} total=$${this.usage.costUsd.toFixed(4)}${meta.toolTurns ? ` web=🔎x${meta.toolTurns}` : ''}`);
     }
 
     private broadcastUsage() {
@@ -929,7 +929,7 @@ export class OfficeRoom extends Room<OfficeState> {
                 await this.remember(id, `Replied: ${result}`, 'conversation', 0.6);
             }
         } else if (d.action === 'meeting') {
-            this.startMeeting(id, d.attendees || [], String(d.message || d.thought || 'Team sync').slice(0, 80));
+            this.startMeeting(id, d.attendees || [], String(d.message || d.thought || 'Team sync').slice(0, 300)); // full agenda for the minutes; labels are shortened separately
         } else if (d.action === 'delegate') {
             this.broadcast('chat', { sender: 'System', text: `⚠️ ${spec.name} tried to delegate without a task title.` });
         }
