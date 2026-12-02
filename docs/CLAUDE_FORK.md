@@ -71,6 +71,11 @@ Using the UI:
   `README_SUMMARY.md`. When a task finishes, a **Task Completed** card lists the files (Open File, Open Output Folder);
   the Task Board's **📂 Output** button brings it back. The main document opens automatically (turn this off in Settings).
   Only documents and images open directly; scripts and programs only ever open their folder.
+- **Panels**: Office Chat and Agent Pulse can be dragged, minimised (−) or closed (✕); reopen them with the
+  **💬 Chat** / **📈 Pulse** buttons next to Settings (Chat shows unread messages). Closing the chat keeps its messages.
+- **After updating the code**, stop the app (Ctrl+C) and run `npm run build` then `npm start`. If the server is older
+  than the page, an orange banner says so; if the server stops, the page shows "Not connected" and reloads itself
+  when it is back.
 - **⚙️ Settings** (bottom-left): output folder, "Auto-open output when completed", and the developer toggle
   **Simulate Out of Credits / Wake Up** to test the sleep flow without using your allowance (no Claude calls while on).
 
