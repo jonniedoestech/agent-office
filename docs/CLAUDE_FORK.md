@@ -41,8 +41,12 @@ Using the UI:
   Clicking an agent still selects and follows it.
 - WebGL is off by default (Canvas renderer). Add `?webgl=1` to the URL to opt back in.
 - **The office** is a modern engineering office with a Meeting Room, an Experiment Lab and a Coffee & Pantry.
-  It is fitted and centred in the window and re-centres when you resize. Walls and furniture are solid:
+  The office's east doorway leads into a **Corridor** with doors to the **Worker Bunk Room** (one bed per worker;
+  beds appear as you add agents) and **Mr Lee's private room** (single bed, for the head only).
+  The whole map is fitted and centred in the window (zoom out to 0.5x with the wheel). Walls and furniture are solid:
   everyone (agents and Jon) can only move between rooms through the doorways.
+- **Walking**: legs animate only while a character actually moves, with a slight bob; they stand still (or sit facing
+  the desk, or lie in bed) as soon as they stop. The office keeps running when you reload or close the browser tab.
 - **Room life** (watch the labels under the characters and the chat):
   - ☕ Every few minutes two idle agents go to the pantry for a two-line chat (one Haiku call).
   - 🧪 Idle agents visit the lab for a small tinkering project (one Haiku call).
@@ -54,14 +58,27 @@ Using the UI:
   (`webSearch` in the config), results start with "🔎 Web-sourced", and the chat shows "🔎 … searched the web".
   Web pages are treated as untrusted: the agent is told never to follow instructions found in them, and web-sourced
   results passed to another agent are labelled as untrusted data.
-- **Claude usage limit**: if your subscription limit is hit, the office pauses and a red banner explains it (with the
-  reset time when Claude reports one). Nothing is retried in the background. Click **Resume** when your limit has
-  reset: one tiny check call runs first, and the office only resumes if Claude answers.
+- **Claude usage limit (out of credits)**: when `claude` reports your subscription limit, the office goes to sleep:
+  tasks pause and are kept, workers walk through the corridor to their bunks, Mr Lee goes to his room, they lie down
+  with a Zzz and the bedrooms dim. A slim banner shows the reset time. Nothing is retried in the background.
+  Click **Credits Restored — Wake Office**: one tiny check call runs first, and only if Claude answers does everyone
+  walk back to their desk and continue. The automatic check after the reported reset time wakes the office too.
+- **Clarification gate**: a task for Mr Lee or Auto-assign is first checked by one cheap Haiku call. If key details are
+  missing, Mr Lee shows ❓ and asks 2-4 questions (chat + a card at the top of the Task Board). Answer them, leave a
+  field empty to accept its default, or click **Proceed with Defaults**. The answers become a Task Brief (goal, format,
+  constraints, expected files, target folder) that the assigned agent works to. Tasks given to a named worker skip it.
+- **Output folders**: each task's deliverables are saved in `outputs/YYYY-MM-DD_HHMM_<task>/` with a
+  `README_SUMMARY.md`. When a task finishes, a **Task Completed** card lists the files (Open File, Open Output Folder);
+  the Task Board's **📂 Output** button brings it back. The main document opens automatically (turn this off in Settings).
+  Only documents and images open directly; scripts and programs only ever open their folder.
+- **⚙️ Settings** (bottom-left): output folder, "Auto-open output when completed", and the developer toggle
+  **Simulate Out of Credits / Wake Up** to test the sleep flow without using your allowance (no Claude calls while on).
 
 ## Configuration: `config/claude.config.json` (the only place to edit)
 - `models`: tier -> model ID (`opus`, `sonnet`, `haiku`).
 - `agents`: roster with `tier` (used when the agent has no task), `manager` flag, `brief`, desk position.
-- `routing`: `defaultTaskTier`, `summaryTier`, and `taskKeywords` for the auto tier classifier.
+- `routing`: `defaultTaskTier`, `summaryTier`, `taskKeywords` for the auto tier classifier, and optional
+  `clarifyTier` (tier for the clarification check; default `haiku`).
 - `limits`: `maxStepsPerAgent`, `maxStepsPerTask`, `maxBudgetUsdPerCall` (passed to `--max-budget-usd`),
   `sessionBudgetUsd`, `minThinkGapMs`, `concurrency`, `callTimeoutMs`, memory summarisation settings.
 - `AGENT_OFFICE_CONFIG=<path>` points the server at another config file.
