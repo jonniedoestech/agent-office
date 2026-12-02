@@ -39,8 +39,10 @@ export class OfficeState extends Schema {
     declare agents: MapSchema<AgentState>;
     declare officeTime: string;
     declare timeScale: number;
+    declare bedCount: number;
 }
 
 type({ map: AgentState })(OfficeState.prototype, "agents");
 type("string")(OfficeState.prototype, "officeTime");
 type("number")(OfficeState.prototype, "timeScale");
+type("number")(OfficeState.prototype, "bedCount");

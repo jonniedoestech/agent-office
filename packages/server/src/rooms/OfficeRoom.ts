@@ -1,6 +1,6 @@
 import { Room, Client } from 'colyseus';
 import { OfficeState, AgentState } from '../schema/OfficeState';
-import { Agent, Office, OfficeConfig, Decision, MemoryEntry, OFFICE_LAYOUT, Tile, RoomId, isWalkable, nearestWalkable, findPath, getRoom } from '@agent-office/core';
+import { Agent, Office, OfficeConfig, Decision, MemoryEntry, OFFICE_LAYOUT, Tile, RoomId, isWalkable, nearestWalkable, findPath, getRoom, BedSlot, BUNK_SLOTS, MANAGER_BED, setBunkCount } from '@agent-office/core';
 import { ClaudeCliAdapter } from '@agent-office/adapters';
 import { loadConfig, classifyTaskTier, isTier, AgentSpec, Tier, HIGHEST_TIER } from '../config';
 import { TaskRow, AgentProfile } from '../memory/MemoryStore';
@@ -63,6 +63,7 @@ export class OfficeRoom extends Room<OfficeState> {
     private playerId = '';
     private lastPlayerMove = 0;
     private seats: Map<string, Tile> = new Map();
+    private beds: Map<string, BedSlot> = new Map();
     private paths: Map<string, { goal: string; steps: Tile[] }> = new Map();
     private stuckTicks: Map<string, number> = new Map();
     private talkTargets: Map<string, { id: string; until: number }> = new Map();
@@ -118,7 +119,7 @@ export class OfficeRoom extends Room<OfficeState> {
 
         const config: OfficeConfig = {
             name: options.name || 'Startup HQ',
-            grid: { width: 40, height: 40, tileSize: 16 },
+            grid: { width: OFFICE_LAYOUT.width, height: OFFICE_LAYOUT.height, tileSize: OFFICE_LAYOUT.tile },
             rooms: [],
             furniture: [],
             spawnPoints: [{ x: 10, y: 10 }],
@@ -134,6 +135,7 @@ export class OfficeRoom extends Room<OfficeState> {
         for (const profile of await this.memoryStore.listAgents()) this.agentSpecs.set(profile.id, this.toSpec(profile));
         for (const spec of [...this.agentSpecs.values()]) await this.spawnAgent(spec);
         this.refreshPrompts();
+        this.refreshBeds();
         this.spawnPlayer();
 
         // Resume open tasks persisted from a previous run.
@@ -353,6 +355,7 @@ export class OfficeRoom extends Room<OfficeState> {
         const spec = this.toSpec(profile);
         await this.spawnAgent(spec);
         this.refreshPrompts();
+        this.refreshBeds();
         this.broadcast('agents-sync', this.rosterPayload());
         this.broadcast('chat', { sender: 'System', text: prev ? `✏️ Updated ${name} (${role}, ${spec.tier})` : `👋 ${name} joined as ${role} (${spec.tier})` });
         return spec;
@@ -405,6 +408,27 @@ export class OfficeRoom extends Room<OfficeState> {
     }
 
     // ─── SEATS & MOVEMENT (shared layout, server-enforced) ───
+
+    /**
+     * Beds: the head (the sole Manager) gets the private room's bed; every other agent is a worker and claims the
+     * lowest free bunk, in roster order. Claims are kept once made, so nobody's bed moves when the roster changes.
+     * The number of bunk beds (and their collision) follows the number of workers.
+     */
+    private refreshBeds() {
+        const specs = [...this.agentSpecs.values()];
+        const workers = specs.filter(s => !s.head);
+        for (const id of [...this.beds.keys()]) if (!this.agentSpecs.has(id)) this.beds.delete(id);
+        for (const s of specs) if (s.head) this.beds.set(s.id, MANAGER_BED);
+        const taken = new Set([...this.beds.values()]);
+        for (const w of workers) {
+            const mine = this.beds.get(w.id);
+            if (mine && mine !== MANAGER_BED) continue;
+            const free = BUNK_SLOTS.find(b => !taken.has(b));
+            if (free) { this.beds.set(w.id, free); taken.add(free); } else this.beds.delete(w.id); // room full: no bed
+        }
+        const highest = Math.max(0, ...workers.map(w => BUNK_SLOTS.indexOf(this.beds.get(w.id)!) + 1));
+        this.state.bedCount = setBunkCount(Math.max(workers.length, highest));
+    }
 
     /** Give each agent a real desk seat from the layout; the head gets the manager desk. */
     private assignSeat(spec: AgentSpec): Tile {

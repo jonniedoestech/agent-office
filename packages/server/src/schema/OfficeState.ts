@@ -41,6 +41,8 @@ export class OfficeState extends Schema {
     @type({ map: AgentState }) agents = new MapSchema<AgentState>();
     @type('string') officeTime: string = new Date().toISOString();
     @type('number') timeScale: number = 1;
+    /** Bunk beds in the Worker Bunk Room (one per worker); the UI draws this many. */
+    @type('number') bedCount: number = 0;
 
     createAgent(id: string, name: string) {
         this.agents.set(id, new AgentState(id, name));

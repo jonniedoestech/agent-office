@@ -1,5 +1,5 @@
 import Phaser from 'phaser';
-import { OFFICE_LAYOUT, LayoutFurniture } from '../../../core/src/office/OfficeLayout';
+import { OFFICE_LAYOUT, LayoutFurniture, BUNK_SLOTS } from '../../../core/src/office/OfficeLayout';
 
 type G = Phaser.GameObjects.Graphics;
 type Rect = { x: number; y: number; w: number; h: number };
@@ -13,7 +13,24 @@ const ROOM_LABELS: Record<string, string> = {
     lab: '🧪 Experiment Lab',
     pantry: '☕ Coffee & Pantry',
     office: '💻 Engineering Office',
+    corridor: '🚪 Corridor',
+    bunks: '🛏️ Worker Bunk Room',
+    'manager-room': "🛏️ Manager's Room (private)",
 };
+
+/** Blanket colours for bunk beds (cycled by slot). */
+const BLANKETS = [0x3b82f6, 0x16a34a, 0xd97706, 0x9333ea, 0xdc2626, 0x0d9488];
+
+function planks(g: G, r: Rect, base: number, line: number): void {
+    const p = px(r);
+    fill(g, base, p.x, p.y, p.w, p.h);
+    g.lineStyle(1, line, 0.7);
+    for (let y = 0; y <= r.h; y++) g.lineBetween(p.x, p.y + y * T, p.x + p.w, p.y + y * T);
+    for (let y = 0; y < r.h; y++) {
+        const off2 = (y % 2) * 8;
+        for (let x = off2; x < p.w; x += 16) g.lineBetween(p.x + x, p.y + y * T, p.x + x, p.y + y * T + T);
+    }
+}
 
 function fill(g: G, color: number, x: number, y: number, w: number, h: number, a = 1): void {
     g.fillStyle(color, a);
@@ -57,15 +74,45 @@ function drawFloors(g: G): void {
     fill(g, 0xb8bfc7, lab.x, lab.y, lab.w, lab.h);
     gridLines(g, rooms.lab.area, 0xa2aab3, 0.6);
 
-    const pan = px(rooms.pantry.area);
-    fill(g, 0x8a6a48, pan.x, pan.y, pan.w, pan.h);
-    // wood planks
-    g.lineStyle(1, 0x735636, 0.7);
-    for (let y = 0; y <= rooms.pantry.area.h; y++) g.lineBetween(pan.x, pan.y + y * T, pan.x + pan.w, pan.y + y * T);
-    for (let y = 0; y < rooms.pantry.area.h; y++) {
-        const off2 = (y % 2) * 8;
-        for (let x = off2; x < pan.w; x += 16) g.lineBetween(pan.x + x, pan.y + y * T, pan.x + x, pan.y + y * T + T);
+    planks(g, rooms.pantry.area, 0x8a6a48, 0x735636);
+
+    // east wing: corridor (tiles + runner), bunk room (soft carpet), manager's room (warm dark wood)
+    const cor = px(rooms.corridor.area);
+    fill(g, 0x2c3340, cor.x, cor.y, cor.w, cor.h);
+    gridLines(g, rooms.corridor.area, 0x394252, 0.7);
+    fill(g, 0x7f1d1d, cor.x, cor.y + T, cor.w, T, 0.55);
+    fill(g, 0xd4af37, cor.x, cor.y + T + 1, cor.w, 1, 0.5);
+    fill(g, 0xd4af37, cor.x, cor.y + 2 * T - 2, cor.w, 1, 0.5);
+
+    const bunk = px(rooms.bunks.area);
+    fill(g, 0x2f3b55, bunk.x, bunk.y, bunk.w, bunk.h);
+    gridLines(g, rooms.bunks.area, 0x37466a, 0.35);
+
+    planks(g, rooms['manager-room'].area, 0x5b3b25, 0x4a2f1c);
+    for (const rug of OFFICE_LAYOUT.rugs) {
+        const p = px(rug);
+        fill(g, 0x8b1e3f, p.x, p.y, p.w, p.h, 0.9);
+        fill(g, 0xd4af37, p.x + 2, p.y + 2, p.w - 4, p.h - 4, 0.9);
+        fill(g, 0x8b1e3f, p.x + 4, p.y + 4, p.w - 8, p.h - 8, 0.95);
+        fill(g, 0xb83a5e, p.x + 8, p.y + 8, p.w - 16, Math.max(2, p.h - 16), 0.6);
     }
+}
+
+/** Bunk beds: one per worker (count comes from the server). Redrawn when the roster changes. */
+export function drawBunkBeds(g: G, count: number): void {
+    g.clear();
+    BUNK_SLOTS.slice(0, count).forEach((slot, i) => {
+        const p = px(slot.bed);
+        fill(g, 0x000000, p.x + 1, p.y + 2, p.w, p.h, 0.3);
+        fill(g, 0x6b4a2b, p.x, p.y, p.w, p.h);             // wooden frame
+        fill(g, 0x8a623a, p.x, p.y, p.w, 3);               // headboard
+        fill(g, 0xe5e7eb, p.x + 2, p.y + 4, p.w - 4, 6);  // pillow
+        fill(g, 0xffffff, p.x + 3, p.y + 5, p.w - 6, 2);
+        const c = BLANKETS[i % BLANKETS.length];
+        fill(g, c, p.x + 1, p.y + 12, p.w - 2, p.h - 14);   // blanket
+        fill(g, 0xffffff, p.x + 1, p.y + 12, p.w - 2, 2, 0.5);
+        fill(g, 0x000000, p.x + 1, p.y + p.h - 4, p.w - 2, 1, 0.2);
+    });
 }
 
 // ─── Walls and doors ───
@@ -330,6 +377,71 @@ const drawers: Record<string, (g: G, x: number, y: number, w: number, h: number)
         fill(g, 0x174049, x, y + 2, 3, h - 2);
         fill(g, 0x174049, x + w - 3, y + 2, 3, h - 2);
     },
+    'double-bed'(g, x, y, w, h) {
+        fill(g, 0x000000, x + 2, y + 3, w, h, 0.35);
+        fill(g, 0x3e2616, x, y, w, h);                      // dark wood frame
+        fill(g, 0x7a5034, x, y, w, 5);                      // headboard
+        fill(g, 0xd4af37, x + 2, y + 1, w - 4, 1);
+        fill(g, 0xf5f5f4, x + 3, y + 7, Math.floor(w / 2) - 4, 7); // two pillows
+        fill(g, 0xf5f5f4, x + Math.floor(w / 2) + 1, y + 7, Math.floor(w / 2) - 4, 7);
+        fill(g, 0x7c1d3a, x + 2, y + 17, w - 4, h - 19);    // burgundy duvet
+        fill(g, 0xd4af37, x + 2, y + 17, w - 4, 2);
+        fill(g, 0x9f2a4f, x + 4, y + 21, w - 8, h - 25, 0.7);
+    },
+    nightstand(g, x, y, w, h) {
+        fill(g, 0x000000, x + 1, y + h - 1, w - 1, 2, 0.3);
+        fill(g, 0x5a3a24, x + 1, y + 2, w - 2, h - 3);
+        fill(g, 0x7a5034, x + 1, y + 2, w - 2, 2);
+        fill(g, 0xfde68a, x + 5, y + 3, 6, 4);              // lamp shade
+        fill(g, 0xfef3c7, x + 3, y, 10, 3, 0.35);           // glow
+    },
+    wardrobe(g, x, y, w, h) {
+        fill(g, 0x3e2616, x, y, w, h);
+        fill(g, 0x6b4426, x + 1, y + 1, w - 2, h - 3);
+        for (let i = 1; i < 3; i++) fill(g, 0x3e2616, x + Math.floor((w * i) / 3), y + 1, 1, h - 3);
+        fill(g, 0xd4af37, x + Math.floor(w / 3) - 3, y + 7, 2, 3);
+        fill(g, 0xd4af37, x + Math.floor((2 * w) / 3) + 2, y + 7, 2, 3);
+    },
+    bookshelf(g, x, y, w, h) {
+        fill(g, 0x3e2616, x, y, w, h);
+        const cols = [0xef4444, 0x3b82f6, 0xf59e0b, 0x22c55e, 0xa855f7, 0xe5e7eb];
+        for (let row = 0; row < Math.floor(h / 8); row++) {
+            for (let i = 0; i < Math.floor((w - 2) / 3); i++) fill(g, cols[(row * 2 + i) % cols.length], x + 1 + i * 3, y + 2 + row * 8, 2, 5);
+            fill(g, 0x5a3a24, x, y + 7 + row * 8, w, 1);
+        }
+    },
+    'writing-desk'(g, x, y, w, h) {
+        fill(g, 0x000000, x + 1, y + h - 1, w - 1, 2, 0.3);
+        fill(g, 0x5a3a24, x, y, w, h);
+        fill(g, 0x7a5034, x, y, w, 2);
+        fill(g, 0xf5f5f4, x + 6, y + 4, 9, 7);              // papers
+        fill(g, 0x1f2937, x + w - 16, y + 3, 10, 7);        // laptop
+        fill(g, 0x22d3ee, x + w - 15, y + 4, 8, 4, 0.8);
+        fill(g, 0xfde68a, x + 2, y + 2, 3, 3);              // desk lamp
+    },
+    armchair(g, x, y, w, h) {
+        fill(g, 0x000000, x + 1, y + h - 1, w - 1, 2, 0.3);
+        fill(g, 0x7c1d3a, x, y, w, h);
+        fill(g, 0x9f2a4f, x + 3, y + 3, w - 6, h - 5);
+        fill(g, 0x5f1530, x, y, 3, h);
+        fill(g, 0x5f1530, x + w - 3, y, 3, h);
+    },
+    locker(g, x, y, w, h) {
+        fill(g, 0x475569, x, y, w, h);
+        for (let i = 0; i < Math.floor(h / 16); i++) {
+            fill(g, 0x64748b, x + 1, y + i * 16 + 1, w - 2, 14);
+            fill(g, 0x334155, x + 3, y + i * 16 + 4, w - 6, 1);
+            fill(g, 0x334155, x + 3, y + i * 16 + 6, w - 6, 1);
+            fill(g, 0xcbd5e1, x + w - 4, y + i * 16 + 9, 2, 3);
+        }
+    },
+    bench(g, x, y, w, h) {
+        fill(g, 0x000000, x + 1, y + h - 2, w - 1, 2, 0.3);
+        fill(g, 0x8a623a, x, y + 4, w, h - 8);
+        fill(g, 0xa27a52, x, y + 4, w, 2);
+        fill(g, 0x3e2616, x + 2, y + h - 4, 2, 3);
+        fill(g, 0x3e2616, x + w - 4, y + h - 4, 2, 3);
+    },
     vending(g, x, y, w, h) {
         fill(g, 0x1f2937, x, y, w, h);
         fill(g, 0x38bdf8, x + 2, y + 2, w - 12, h - 4, 0.9); // lit panel
@@ -378,6 +490,11 @@ export function drawOffice(scene: Phaser.Scene): void {
     hazard(g, lab.x * T, (lab.y + lab.h) * T - 4, 3 * T, 4);
 
     drawWalls(g);
+    // a window at the east end of the corridor
+    const cor = L.rooms.find(r => r.id === 'corridor')!.area;
+    const wx = (cor.x + cor.w) * T;
+    fill(g, 0x9bdcf2, wx + 4, cor.y * T + 2, 8, cor.h * T - 4, 0.8);
+    fill(g, 0xdff6ff, wx + 6, cor.y * T + 4, 2, cor.h * T - 8, 0.8);
     drawSeats(g);
     // furniture drawn after seats so desks overlap chair backs cleanly
     for (const f of L.furniture) drawFurniture(g, f);
@@ -391,6 +508,9 @@ export function drawOffice(scene: Phaser.Scene): void {
         if (room.id === 'lab') ly = room.area.y * T + 1;
         if (room.id === 'office') { lx = (room.area.x + 1) * T; ly = room.area.y * T + 2; }
         if (room.id === 'pantry') ly = room.area.y * T + 18;
+        if (room.id === 'bunks') { lx = (room.area.x + 3) * T; ly = (room.area.y + room.area.h - 2) * T + 2; } // clear of lockers and beds
+        if (room.id === 'manager-room') { lx = room.area.x * T + 4; ly = (room.area.y + 2) * T + 2; }
+        if (room.id === 'corridor') { lx = (room.area.x + 5) * T; ly = (room.area.y + 2) * T + 3; }
         scene.add.text(lx, ly, text, {
             fontFamily: 'monospace', fontSize: '9px', fontStyle: 'bold', color: '#f2f5fa',
             backgroundColor: '#0f141ccc', padding: { x: 3, y: 1 }, resolution: 3,

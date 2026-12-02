@@ -2,7 +2,8 @@ import Phaser from 'phaser';
 import * as Colyseus from 'colyseus.js';
 import { OfficeState, AgentState } from './schema';
 import { eventBus } from '../events';
-import { drawOffice } from './drawOffice';
+import { drawOffice, drawBunkBeds } from './drawOffice';
+import { OFFICE_LAYOUT } from '../../../core/src/office/OfficeLayout';
 
 /** Map text is rendered at 3x so it stays crisp when the camera zooms in. */
 const TEXT_RES = 3;
@@ -22,6 +23,8 @@ const AGENT_STEP_MS = 500;         // server moves agents one tile every 5 ticks
 const PLAYER_STEP_MS = 120;        // Jon steps about this often while an arrow key is held
 /** Pixel centre of a tile: characters stand in the middle of their tile, so they pass through doorways cleanly. */
 const tileCentre = (t: number) => t * 16 + 8;
+/** Lowest zoom: small windows can still show every room (office + east wing) at once. */
+const MIN_ZOOM = 0.5;
 const rowFor = (f: Facing) => SHEET_ROW[f === 'left' ? 'right' : f];
 /** The standing frame (middle of the walk cycle) for a facing. */
 const standFrame = (f: Facing) => rowFor(f) * SHEET_COLS + 1;
@@ -79,7 +82,9 @@ export class OfficeScene extends Phaser.Scene {
     private layoutItems: Array<{ id: string; type: string; x: number; y: number; label?: string }> = [];
     private layoutEditMode = false;
     private layoutDragItemId: string | null = null;
-    private gridSize = 40 * 16;
+    private worldW = OFFICE_LAYOUT.width * OFFICE_LAYOUT.tile;
+    private worldH = OFFICE_LAYOUT.height * OFFICE_LAYOUT.tile;
+    private bedLayer?: Phaser.GameObjects.Graphics;
     /** Until the user zooms with the wheel, the zoom is fitted to the window so the whole office is centred. */
     private userZoomed = false;
     private heldMoveKeys: Set<'left' | 'right' | 'up' | 'down'> = new Set();
@@ -125,20 +130,21 @@ export class OfficeScene extends Phaser.Scene {
                 }
             }
 
-            const gridSize = this.gridSize;
-            drawOffice(this);            this.tooltip = this.add.text(0, 0, '', {
+            drawOffice(this);
+            this.bedLayer = this.add.graphics().setDepth(0.5); // bunk beds, one per worker (count from the server)
+            this.tooltip = this.add.text(0, 0, '', {
                 fontSize: '7px', color: '#ffffff', backgroundColor: '#0d1118f2', padding: { x: 4, y: 3 },
                 wordWrap: { width: 170, useAdvancedWrap: true }, resolution: TEXT_RES,
             }).setOrigin(0.5, 1).setDepth(50).setVisible(false); // walls, doors, rooms and furniture come from core/office/OfficeLayout (same data the server walks on)
 
             this.cameras.main.setBackgroundColor('#16213e');
             this.cameras.main.setZoom(this.fitZoom());
-            this.cameras.main.centerOn(gridSize / 2, gridSize / 2);
+            this.cameras.main.centerOn(this.worldW / 2, this.worldH / 2);
             this.scale.on('resize', (gameSize: Phaser.Structs.Size) => {
                 // Keep the camera exactly the size of the canvas (it could lag behind and leave an empty strip).
                 this.cameras.main.setSize(gameSize.width, gameSize.height);
                 if (!this.userZoomed) this.cameras.main.setZoom(this.fitZoom());
-                this.cameras.main.centerOn(gridSize / 2, gridSize / 2);
+                this.cameras.main.centerOn(this.worldW / 2, this.worldH / 2);
             });
             this.customLayoutLayer = this.add.container(0, 0);
             this.customLayoutLayer.setDepth(4);
@@ -202,7 +208,7 @@ export class OfficeScene extends Phaser.Scene {
             });
             this.input.on('gameout', () => { this.panStart = null; this.input.setDefaultCursor('default'); });
             this.input.on('wheel', (_pointer: Phaser.Input.Pointer, _objects: Phaser.GameObjects.GameObject[], _deltaX: number, deltaY: number) => {
-                const nextZoom = Phaser.Math.Clamp(this.cameras.main.zoom - deltaY * 0.001, 1, 3);
+                const nextZoom = Phaser.Math.Clamp(this.cameras.main.zoom - deltaY * 0.001, MIN_ZOOM, 3);
                 this.cameras.main.setZoom(nextZoom);
                 this.userZoomed = true;
             });
@@ -295,6 +301,9 @@ export class OfficeScene extends Phaser.Scene {
                 console.log("First state payload arrived!", state.toJSON());
                 console.log("Agents map size:", state.agents?.size);
                 this.statusText.setText('Colyseus Sync: Active!').setColor('#00ff00');
+                const drawBeds = () => { if (this.bedLayer) drawBunkBeds(this.bedLayer, Number(state.bedCount || 0)); };
+                drawBeds();
+                state.listen('bedCount', drawBeds);
 
                 // Bind chat bus
                 this.room!.onMessage('chat', (message: any) => {
@@ -648,13 +657,13 @@ export class OfficeScene extends Phaser.Scene {
 
     private fitZoom(): number {
         const cam = this.cameras.main;
-        return Phaser.Math.Clamp(Math.min(cam.width, cam.height) / this.gridSize * 0.95, 1, 3);
+        return Phaser.Math.Clamp(Math.min(cam.width / this.worldW, cam.height / this.worldH) * 0.95, MIN_ZOOM, 3);
     }
 
     /** worldView.x = scrollX + (width - width/zoom)/2 in Phaser; clamp in world space, centre when the view is larger. */
     private clampCamera() {
         const cam = this.cameras.main;
-        const W = this.gridSize, H = this.gridSize;
+        const W = this.worldW, H = this.worldH;
         const vw = cam.width / cam.zoom, vh = cam.height / cam.zoom;
         const offX = (cam.width - vw) / 2, offY = (cam.height - vh) / 2;
         let wx = cam.scrollX + offX, wy = cam.scrollY + offY;
