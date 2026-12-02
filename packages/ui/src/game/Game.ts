@@ -4,6 +4,15 @@ import { OfficeState, AgentState } from './schema';
 import { eventBus } from '../events';
 import { drawOffice } from './drawOffice';
 
+/** Map text is rendered at 3x so it stays crisp when the camera zooms in. */
+const TEXT_RES = 3;
+const BUBBLE_MIN_MS = 4500;   // a bubble stays at least this long so it can be read
+const BUBBLE_MAX_MS = 8000;   // and disappears after this
+const BUBBLE_MAX = 3;         // at most this many speech bubbles on screen
+const DEPTH_CHAR = 10;
+const DEPTH_SPEAKING = 20;
+const clip = (t: string, n: number) => (t.length > n ? t.slice(0, n - 1).trimEnd() + '…' : t);
+
 let activeRoom: Colyseus.Room<OfficeState> | undefined;
 
 export function getColyseusRoom() {
@@ -50,6 +59,10 @@ export class OfficeScene extends Phaser.Scene {
     private heldPlayerKeys: Set<'left' | 'right' | 'up' | 'down'> = new Set();
     private lastPlayerSend = 0;
     private playerSprite?: Phaser.GameObjects.Container;
+    private visibleBubbles: Map<string, Phaser.GameObjects.Container> = new Map();
+    private bubbleWaiters: Map<string, () => void> = new Map();
+    private lastBubbleRetry = 0;
+    private tooltip!: Phaser.GameObjects.Text;
     private panStart: { x: number; y: number; scrollX: number; scrollY: number; moved: boolean } | null = null;
 
     constructor() {
@@ -97,7 +110,11 @@ export class OfficeScene extends Phaser.Scene {
             console.log("Animations created: ", hasAnims);
 
             const gridSize = this.gridSize;
-            drawOffice(this); // walls, doors, rooms and furniture come from core/office/OfficeLayout (same data the server walks on)
+            drawOffice(this);
+            this.tooltip = this.add.text(0, 0, '', {
+                fontSize: '7px', color: '#ffffff', backgroundColor: '#0d1118f2', padding: { x: 4, y: 3 },
+                wordWrap: { width: 170, useAdvancedWrap: true }, resolution: TEXT_RES,
+            }).setOrigin(0.5, 1).setDepth(50).setVisible(false); // walls, doors, rooms and furniture come from core/office/OfficeLayout (same data the server walks on)
 
             this.cameras.main.setBackgroundColor('#16213e');
             this.cameras.main.setZoom(this.fitZoom());
@@ -195,6 +212,11 @@ export class OfficeScene extends Phaser.Scene {
                 const active = document.activeElement as HTMLElement | null;
                 const isEditable = active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.tagName === 'SELECT' || active?.isContentEditable;
                 if (isEditable) return;
+                if ((event.code === 'Home' || event.key === 'Home') && !event.repeat && this.room) {
+                    this.room.send('player-reset', {}); // bring Jon back to the entrance if he is ever stuck
+                    event.preventDefault();
+                    return;
+                }
                 const playerDir = toPlayerDirection(event);
                 if (playerDir) {
                     this.heldPlayerKeys.add(playerDir);
@@ -281,6 +303,9 @@ export class OfficeScene extends Phaser.Scene {
 
                 state.agents.onAdd((agent: AgentState, sessionId: string) => {
                     console.log(`[Colyseus] Agent added: ${agent.name} at (${agent.x}, ${agent.y})`);
+                    // If this character was already drawn (entry re-sent), remove the old one so labels never stack.
+                    const previous = this.agentSprites.get(sessionId);
+                    if (previous) { previous.destroy(); this.visibleBubbles.delete(sessionId); this.bubbleWaiters.delete(sessionId); }
                     const container = this.add.container(agent.x * 16, agent.y * 16);
 
                     let sprite;
@@ -300,27 +325,22 @@ export class OfficeScene extends Phaser.Scene {
                         sprite = this.add.rectangle(0, -8, 16, 32, 0x3a86ff);
                     }
 
-                    // Thought bubble (word-wrapped)
-                    const thoughtBubble = this.add.text(0, -36, '', {
-                        fontSize: '9px',
-                        color: '#e0e0e0',
-                        backgroundColor: '#1a1a3eee',
-                        padding: { x: 5, y: 4 },
-                        align: 'center',
-                        wordWrap: { width: 130, useAdvancedWrap: true }
+                    // Speech bubble: what the character SAYS (never internal reasoning). One object, updated in place.
+                    const speech = this.add.text(0, -30, '', {
+                        fontSize: '7px', color: '#f4f6fb', backgroundColor: '#161c28f0',
+                        padding: { x: 3, y: 2 }, align: 'center', resolution: TEXT_RES,
+                        wordWrap: { width: 92, useAdvancedWrap: true }, maxLines: 2,
                     }).setOrigin(0.5, 1);
-                    thoughtBubble.setVisible(false);
+                    speech.setVisible(false);
 
-                    // Emote bubble (emoji above head)
-                    const emoteBubble = this.add.text(8, -24, '', {
-                        fontSize: '12px'
-                    }).setOrigin(0.5);
+                    // Emote (emoji above head)
+                    const emoteBubble = this.add.text(9, -22, '', { fontSize: '9px', resolution: TEXT_RES }).setOrigin(0.5);
                     emoteBubble.setVisible(false);
 
-                    // Name label
-                    const label = this.add.text(0, 16, isPlayer ? `${agent.name} (you)` : agent.name, {
-                        fontSize: '10px', color: isPlayer ? '#ffd166' : '#ffffff',
-                        backgroundColor: '#00000088', padding: { x: 2, y: 1 }
+                    // Name label: small, outlined so it reads on any floor
+                    const label = this.add.text(0, 15, isPlayer ? `${agent.name} (you)` : agent.name, {
+                        fontSize: '7px', fontStyle: 'bold', color: isPlayer ? '#ffd166' : '#ffffff',
+                        stroke: '#000000', strokeThickness: 2, resolution: TEXT_RES,
                     }).setOrigin(0.5, 0);
 
                     // Focus highlight ring (hidden by default)
@@ -329,14 +349,16 @@ export class OfficeScene extends Phaser.Scene {
                     focusRing.strokeCircle(0, 0, 14);
                     focusRing.setVisible(false);
 
-                    const activityLabel = this.add.text(0, 29, '', {
-                        fontSize: '8px', color: '#ffe08a',
-                        backgroundColor: '#1b1f2acc', padding: { x: 3, y: 1 }
+                    // Activity label: ONE per character, short, full text on hover
+                    const activityLabel = this.add.text(0, 24, '', {
+                        fontSize: '6px', color: '#ffe08a', backgroundColor: '#141a24dd',
+                        padding: { x: 2, y: 1 }, resolution: TEXT_RES,
                     }).setOrigin(0.5, 0);
                     activityLabel.setVisible(false);
 
-                    container.add([focusRing, sprite, thoughtBubble, emoteBubble, label, activityLabel]);
-                    container.setSize(32, 48);
+                    container.add([focusRing, sprite, speech, emoteBubble, label, activityLabel]);
+                    container.setSize(24, 40);
+                    container.setDepth(DEPTH_CHAR);
                     container.setInteractive();
                     this.agentSprites.set(sessionId, container);
                     if (isPlayer) this.playerSprite = container;
@@ -344,12 +366,10 @@ export class OfficeScene extends Phaser.Scene {
                     // --- FOCUS MODE: Click to follow ---
                     container.on('pointerdown', () => {
                         if (this.followTarget === container) {
-                            // Unfollow on second click
                             this.followTarget = null;
                             focusRing.setVisible(false);
                             eventBus.dispatchEvent(new CustomEvent('agent-focus', { detail: null }));
                         } else {
-                            // Unfollow previous
                             if (this.followTarget) {
                                 const prevRing = this.followTarget.getAt(0) as Phaser.GameObjects.Graphics;
                                 prevRing?.setVisible(false);
@@ -360,15 +380,71 @@ export class OfficeScene extends Phaser.Scene {
                         }
                     });
 
+                    // --- Bubble state (no per-update timers: one hide timer, minimum read time, global cap) ---
+                    let lastSeen = '';        // last speech text received from the server
+                    let fullSpeech = '';      // full text of the visible bubble (for hover)
+                    let pending = '';         // newer text waiting for the minimum read time or a free slot
+                    let shownAt = 0;
+                    let hideTimer: Phaser.Time.TimerEvent | undefined;
+                    let swapTimer: Phaser.Time.TimerEvent | undefined;
+                    let emoteTimer: Phaser.Time.TimerEvent | undefined;
+                    let lastActivity = '';
+                    let lastLogged = '';
+
+                    const hideBubble = () => {
+                        hideTimer?.remove(); hideTimer = undefined;
+                        speech.setVisible(false);
+                        fullSpeech = '';
+                        container.setDepth(DEPTH_CHAR);
+                        this.visibleBubbles.delete(sessionId);
+                        if (pending) { const p = pending; pending = ''; showSpeech(p); }
+                    };
+                    const showSpeech = (text: string) => {
+                        if (speech.visible && Date.now() - shownAt < BUBBLE_MIN_MS) {
+                            pending = text; // let the current bubble be read first
+                            if (!swapTimer) swapTimer = this.time.delayedCall(BUBBLE_MIN_MS - (Date.now() - shownAt), () => {
+                                swapTimer = undefined;
+                                if (pending) { const p = pending; pending = ''; showSpeech(p); }
+                            });
+                            return;
+                        }
+                        if (!speech.visible && this.visibleBubbles.size >= BUBBLE_MAX) {
+                            pending = text; // too many bubbles on screen: wait for a free slot
+                            this.bubbleWaiters.set(sessionId, () => {
+                                if (this.visibleBubbles.size < BUBBLE_MAX && pending) { const p = pending; pending = ''; this.bubbleWaiters.delete(sessionId); showSpeech(p); }
+                            });
+                            return;
+                        }
+                        this.bubbleWaiters.delete(sessionId);
+                        fullSpeech = text;
+                        speech.setText(clip(text, 70));
+                        speech.setY(-30 - this.bubbleStagger(sessionId, container));
+                        speech.setVisible(true);
+                        shownAt = Date.now();
+                        container.setDepth(DEPTH_SPEAKING);
+                        this.visibleBubbles.set(sessionId, container);
+                        hideTimer?.remove();
+                        hideTimer = this.time.delayedCall(BUBBLE_MAX_MS, hideBubble);
+                    };
+
+                    // Hover: full name, activity and last line (labels themselves stay short)
+                    container.on('pointerover', () => {
+                        const lines = [isPlayer ? `${agent.name} (you)` : agent.name];
+                        if ((agent as any).activity) lines.push((agent as any).activity);
+                        if (fullSpeech) lines.push(`"${fullSpeech}"`);
+                        this.tooltip.setText(lines.join('\n')).setPosition(container.x, container.y - 44).setVisible(true);
+                    });
+                    container.on('pointerout', () => this.tooltip.setVisible(false));
+
                     let prevX = agent.x;
                     let prevY = agent.y;
                     let lastAction = '';
 
                     agent.onChange(() => {
                         const shownName = isPlayer ? `${agent.name} (you)` : agent.name;
-                        const act = (agent as any).activity || '';
-                        if (activityLabel.text !== act) { activityLabel.setText(act); activityLabel.setVisible(!!act); }
                         if (label.text !== shownName) label.setText(shownName);
+                        const act = (agent as any).activity || '';
+                        if (act !== lastActivity) { lastActivity = act; activityLabel.setText(clip(act, 24)); activityLabel.setVisible(!!act); }
                         this.tweens.add({
                             targets: container,
                             x: agent.x * 16,
@@ -391,34 +467,33 @@ export class OfficeScene extends Phaser.Scene {
                             else { s.stop(); }
                         }
 
-                        // --- EMOTE BUBBLES based on action ---
+                        // Emote: only when the action changes, with a single timer
                         const emoteMap: Record<string, string> = {
                             'work': '💻', 'talk': '💬', 'idle': '😌',
-                            'use_tool': '🔧', 'move': '🚶', 'think': '💡'
+                            'use_tool': '🔧', 'move': '🚶', 'think': '💭'
                         };
-                        const emote = emoteMap[agent.action] || '';
-                        if (emote && agent.action !== lastAction) {
-                            emoteBubble.setText(emote);
-                            emoteBubble.setVisible(true);
-                            // Auto-hide after 3s
-                            this.time.delayedCall(3000, () => emoteBubble.setVisible(false));
+                        if (agent.action !== lastAction) {
+                            const emote = emoteMap[agent.action] || '';
+                            if (emote) {
+                                emoteBubble.setText(emote).setVisible(true);
+                                emoteTimer?.remove();
+                                emoteTimer = this.time.delayedCall(2500, () => emoteBubble.setVisible(false));
+                            }
                         }
 
-                        // Thought bubble
-                        if (agent.thought && agent.thought !== '') {
-                            thoughtBubble.setText(agent.thought);
-                            thoughtBubble.setVisible(true);
-                            this.time.delayedCall(6000, () => thoughtBubble.setVisible(false));
-                        }
+                        // Speech: only when the server's text actually changes (moving no longer re-triggers it)
+                        const said = agent.thought || '';
+                        if (said !== lastSeen) { lastSeen = said; if (said) showSpeech(said); }
 
                         // --- SYSTEM LOG EVENT --- (the player is not an AI agent: no log/telemetry)
-                        if (isPlayer) { prevX = agent.x; prevY = agent.y; return; }
-                        if (agent.action !== lastAction || agent.thought !== '') {
+                        if (isPlayer) { prevX = agent.x; prevY = agent.y; lastAction = agent.action; return; }
+                        if (agent.action !== lastAction || said !== lastLogged) {
+                            lastLogged = said;
                             eventBus.dispatchEvent(new CustomEvent('activity-log', {
                                 detail: {
                                     agent: agent.name,
                                     action: agent.action,
-                                    thought: agent.thought,
+                                    thought: said,
                                     time: new Date().toLocaleTimeString()
                                 }
                             }));
@@ -447,6 +522,8 @@ export class OfficeScene extends Phaser.Scene {
                         sprite.destroy();
                         this.agentSprites.delete(sessionId);
                     }
+                    this.visibleBubbles.delete(sessionId);
+                    this.bubbleWaiters.delete(sessionId);
                 });
             });
 
@@ -458,6 +535,10 @@ export class OfficeScene extends Phaser.Scene {
     }
 
     update() {
+        if (this.bubbleWaiters.size && Date.now() - this.lastBubbleRetry > 400) {
+            this.lastBubbleRetry = Date.now();
+            for (const retry of [...this.bubbleWaiters.values()]) retry();
+        }
         if (this.cinematicReleaseAt > 0 && Date.now() > this.cinematicReleaseAt) {
             this.cinematicReleaseAt = 0;
             this.followTarget = null;
@@ -488,6 +569,15 @@ export class OfficeScene extends Phaser.Scene {
             cam.scrollY += (targetY - cam.scrollY) * 0.08;
         }
         this.clampCamera();
+    }
+
+    /** Lift a new bubble above other visible bubbles that are close by, so they don't overlap. */
+    private bubbleStagger(id: string, c: Phaser.GameObjects.Container): number {
+        let n = 0;
+        for (const [other, oc] of this.visibleBubbles) {
+            if (other !== id && Math.abs(oc.x - c.x) < 80 && Math.abs(oc.y - c.y) < 28) n++;
+        }
+        return n * 15;
     }
 
     private fitZoom(): number {
@@ -619,6 +709,24 @@ export function setupPhaser(parentId: string) {
     // RESIZE mode alone did not grow the canvas when the window got bigger (office stayed top-left);
     // resize explicitly so the scene's 'resize' handler can re-fit and re-centre the office.
     window.addEventListener('resize', () => game.scale.resize(window.innerWidth, window.innerHeight));
+
+    // Hand the arrow keys back to Jon. Root cause of "controls stopped working": after sending a task or chat with
+    // Enter, focus stayed in the (now empty) text box, so arrow keys went to the box; and clicking the office did not
+    // release it because Phaser prevents the default mousedown focus change.
+    const isTextField = (el: Element | null) =>
+        !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || (el as HTMLElement).isContentEditable);
+    const releaseFocus = () => {
+        const el = document.activeElement as HTMLElement | null;
+        if (isTextField(el)) el!.blur();
+    };
+    document.addEventListener('keydown', (e) => {
+        const el = document.activeElement;
+        if (e.key === 'Escape' && isTextField(el)) releaseFocus();
+        else if (e.key === 'Enter' && el?.tagName === 'INPUT') setTimeout(releaseFocus, 0); // after the panel submits
+    });
+    document.addEventListener('pointerdown', (e) => {
+        if (e.target instanceof HTMLCanvasElement) releaseFocus();
+    }, { capture: true });
 
     // When ANY input/textarea/select is focused, fully disable Phaser keyboard
     // When they blur, re-enable it
