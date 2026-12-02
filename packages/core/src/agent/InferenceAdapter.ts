@@ -23,6 +23,10 @@ export interface CompletionResponse {
     toolCalls?: ToolCall[];
     usage: { prompt: number; completion: number };
     latency: number;
+    /** Actual model ID that served the call (as reported by the provider). */
+    model?: string;
+    /** Notional cost reported by the provider, used as a budget proxy. */
+    costUsd?: number;
 }
 
 export interface InferenceAdapter {

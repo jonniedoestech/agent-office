@@ -5,7 +5,9 @@ export interface ToolDefinition {
 }
 
 export interface InferenceConfig {
-    provider: 'ollama' | 'openai' | 'gaia' | 'anthropic' | 'custom';
+    provider: 'claude-cli' | 'custom';
+    /** Model tier key from config/claude.config.json (opus | sonnet | haiku). */
+    tier?: string;
     model: string;
     baseUrl?: string;
     apiKey?: string;

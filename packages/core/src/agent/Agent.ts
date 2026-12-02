@@ -7,17 +7,22 @@ export interface Perception {
     time: string;
     location: string;
     nearbyAgents: { name: string; role: string; distance: number }[];
-    currentTask: any | null;
+    currentTask: { id: number; title: string; createdBy?: string | null; step: number; maxSteps: number } | null;
     recentMessages: ConversationMessage[];
     memories: string[];
+    /** Rolling summary of older memories (persisted in SQLite). */
+    summary?: string;
 }
 
 export interface Decision {
     thought: string;
-    action: 'move' | 'talk' | 'work' | 'use_tool' | 'idle';
+    action: 'talk' | 'delegate' | 'complete' | 'idle' | 'move' | 'work' | 'use_tool';
     target?: string;
     message?: string;
     toolCall?: { name: string; params: any };
+    task?: { title: string; assignee: string };
+    meta?: { model: string; costUsd: number; inTok: number; outTok: number };
+    error?: string;
 }
 
 export interface ActionResult {
@@ -115,91 +120,61 @@ export class Agent {
 
     // --- Core Think Cycle ---
 
-    async think(perception: Perception): Promise<Decision> {
+    /**
+     * One decision step. `model` is the full model ID picked by the caller's tier router.
+     * Prompt = short static system prompt (persona + output contract) + small dynamic user prompt
+     * (task, unread messages, rolling memory summary, last few memories). Full history is never resent.
+     */
+    async think(perception: Perception, model?: string): Promise<Decision> {
         this.status = 'THINKING';
 
         if (!this.adapter) {
-            console.warn(`[Agent ${this.config.name}] No InferenceAdapter set, mocking thought...`);
-            return { thought: "Waiting for inference adapter...", action: "idle" };
+            return { thought: 'No inference adapter set.', action: 'idle', error: 'no adapter' };
         }
+
+        const team = perception.nearbyAgents.map(a => `${a.name} (${a.role})`).join(', ') || 'none';
+        const system = `You are ${this.config.name}, ${this.config.role} in a small virtual office. ${this.config.inference.systemPrompt}
+Teammates: ${team}.
+Reply with ONE JSON object and nothing else:
+{"thought":"<=20 words","action":"talk|delegate|complete|idle","target":"teammate name (talk)","message":"text for talk, or the finished deliverable for complete","task":{"title":"short task","assignee":"teammate name"}}
+Rules: use talk only when a message needs an answer or you need information; pleasantries and thanks need no reply (idle). If you have a task, either delegate parts (delegate, one per step) or finish it (complete, deliverable in message, max 150 words). Delegate only if it truly saves work. Never invent teammates.`;
+
+        const parts: string[] = [];
+        if (perception.currentTask) {
+            const t = perception.currentTask;
+            parts.push(`Your task #${t.id}: ${t.title}${t.createdBy ? ` (from ${t.createdBy})` : ''}. Step ${t.step} of max ${t.maxSteps}${t.step >= t.maxSteps ? ' - you MUST complete now' : ''}.`);
+        } else {
+            parts.push('No task assigned.');
+        }
+        if (perception.recentMessages.length > 0) {
+            parts.push('Unread messages:\n' + perception.recentMessages.map(m => `- ${m.from}: ${m.content}`).join('\n'));
+        }
+        if (perception.summary) parts.push(`Memory summary: ${perception.summary}`);
+        if (perception.memories.length > 0) parts.push('Recent:\n' + perception.memories.map(m => `- ${m}`).join('\n'));
 
         try {
-            // Build rich context
-            const nearbyStr = perception.nearbyAgents.length > 0
-                ? `Nearby: ${perception.nearbyAgents.map(a => `${a.name} (${a.role})`).join(', ')}`
-                : 'You are alone at your desk.';
-
-            const messageStr = perception.recentMessages.length > 0
-                ? `Recent messages:\n${perception.recentMessages.map(m => `  ${m.from}: "${m.content}"`).join('\n')}`
-                : '';
-
-            const memoryStr = perception.memories.length > 0
-                ? `Your recent memories:\n${perception.memories.slice(-5).join('\n')}`
-                : '';
-
-            const taskStr = perception.currentTask
-                ? `Your assigned task: ${JSON.stringify(perception.currentTask)}`
-                : 'No task assigned yet.';
-
-            const prompt = `You are ${this.config.name}, a ${this.config.role} in a virtual office.
-Personality: ${this.config.personality.communicationStyle} style. Traits: ${JSON.stringify(this.config.personality.traits)}.
-System: ${this.config.inference.systemPrompt}
-Current Time: ${perception.time}
-Location: ${perception.location}
-${nearbyStr}
-${taskStr}
-${messageStr}
-${memoryStr}
-
-You must decide your next action. Reply ONLY with a JSON object:
-{
-  "thought": "your brief inner monologue (max 30 words)",
-  "action": "work" | "talk" | "idle" | "use_tool",
-  "target": "agent name if talking, or tool name if using tool",
-  "message": "what you say if action is talk",
-  "toolCall": { "name": "tool_name", "params": {} }
-}
-
-Rules:
-- If someone sent you a message, you should respond with action "talk"
-- Keep thoughts SHORT (under 30 words)
-- If you have a task, work on it
-- Be collaborative and social`;
-
             const res = await this.adapter.complete({
-                model: this.config.inference.model,
-                messages: [{ role: 'user', content: prompt }],
-                temperature: 0.7
+                model: model || this.config.inference.model,
+                messages: [{ role: 'system', content: system }, { role: 'user', content: parts.join('\n\n') }],
             });
-
+            const meta = { model: res.model || model || this.config.inference.model, costUsd: res.costUsd || 0, inTok: res.usage.prompt, outTok: res.usage.completion };
             const match = res.content.match(/\{[\s\S]*\}/);
-            const decisionStr = match ? match[0] : null;
-
-            if (decisionStr) {
-                const parsed = JSON.parse(decisionStr);
-                const decision: Decision = {
-                    thought: (parsed.thought || "Thinking...").slice(0, 120),
-                    action: parsed.action || "idle",
-                    target: parsed.target,
-                    message: parsed.message,
-                    toolCall: parsed.toolCall
-                };
-
-                // Auto-remember this thought
-                this.addMemory({
-                    content: decision.thought,
-                    type: 'thought',
-                    timestamp: perception.time,
-                    importance: 0.3
-                });
-
-                return decision;
-            }
-        } catch (e) {
-            console.error(`[Agent ${this.config.name}] Inference failed:`, e);
+            if (!match) return { thought: 'Could not parse a decision.', action: 'idle', meta, error: `unparseable: ${res.content.slice(0, 120)}` };
+            const parsed = JSON.parse(match[0]);
+            const action = ['talk', 'delegate', 'complete', 'idle'].includes(parsed.action) ? parsed.action : 'idle';
+            return {
+                thought: String(parsed.thought || '').slice(0, 160),
+                action,
+                target: parsed.target,
+                message: parsed.message,
+                task: parsed.task && parsed.task.title ? { title: String(parsed.task.title).slice(0, 200), assignee: String(parsed.task.assignee || '') } : undefined,
+                meta,
+            };
+        } catch (e: any) {
+            return { thought: 'Inference failed.', action: 'idle', error: e?.message || String(e) };
+        } finally {
+            this.status = 'IDLE';
         }
-
-        return { thought: "Systems recovering...", action: "idle" };
     }
 
     async act(decision: Decision): Promise<ActionResult> {

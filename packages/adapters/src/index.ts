@@ -1,3 +1,2 @@
-export * from './OllamaAdapter';
-export * from './OpenAICompatibleAdapter';
+export * from './ClaudeCliAdapter';
 export * from './PromptBuilder';

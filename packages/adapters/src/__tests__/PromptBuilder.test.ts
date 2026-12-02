@@ -9,8 +9,8 @@ describe('PromptBuilder', () => {
             role: 'Engineer',
             avatar: 'alice.png',
             inference: {
-                provider: 'ollama',
-                model: 'llama3.2:latest',
+                provider: 'claude-cli',
+                model: 'claude-haiku-5-5',
                 systemPrompt: '',
                 tools: []
             },
