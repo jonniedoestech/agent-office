@@ -83,6 +83,8 @@ export function TaskBoard() {
                     setRoster(Array.isArray(agents) ? agents : []);
                 });
                 room.onMessage('usage-update', (u: Usage) => setUsage(u));
+                // Join-time messages can arrive before these handlers exist; ask the server to resend.
+                room.send('sync-request', {});
                 clearInterval(checkRoom);
             }
         }, 500);

@@ -824,7 +824,9 @@ export class OfficeScene extends Phaser.Scene {
 
 export function setupPhaser(parentId: string) {
     const config: Phaser.Types.Core.GameConfig = {
-        type: Phaser.AUTO,
+        // Canvas by default: some embedded/older GPUs throw "Framebuffer status: Incomplete Attachment" under WebGL.
+        // Opt back into WebGL with ?webgl=1.
+        type: new URLSearchParams(window.location.search).has('webgl') ? Phaser.AUTO : Phaser.CANVAS,
         parent: parentId,
         width: window.innerWidth,
         height: window.innerHeight,
