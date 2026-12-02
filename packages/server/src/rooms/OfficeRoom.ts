@@ -176,6 +176,13 @@ export class OfficeRoom extends Room<OfficeState> {
             await this.createAndAssignTask(title, targetId, tier, null);
         });
 
+        // UI panels subscribe after join; resend roster, tasks and usage on request.
+        this.onMessage('sync-request', async (client) => {
+            client.send('tasks-sync', await this.memoryStore.getTasks());
+            client.send('agents-sync', [...this.agentSpecs.values()].map(s => ({ id: s.id, name: s.name, role: s.role, tier: s.tier })));
+            client.send('usage-update', this.usagePayload());
+        });
+
         // Resume after the step/budget caps paused the office.
         this.onMessage('reset-budget', () => {
             this.paused = false;
@@ -395,7 +402,10 @@ export class OfficeRoom extends Room<OfficeState> {
                 await this.finishTask(id, task.id, task.title, task.created_by, 'completed', result, d.meta?.model || task.model || '');
             } else if (result) {
                 this.broadcast('chat', { sender: spec.name, text: `💬 ${result}` });
+                await this.remember(id, `Replied: ${result}`, 'conversation', 0.6);
             }
+        } else if (d.action === 'delegate') {
+            this.broadcast('chat', { sender: 'System', text: `⚠️ ${spec.name} tried to delegate without a task title.` });
         }
     }
 

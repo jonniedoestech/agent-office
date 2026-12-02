@@ -167,7 +167,10 @@ Rules: use talk only when a message needs an answer or you need information; ple
                 action,
                 target: parsed.target,
                 message: parsed.message,
-                task: parsed.task && parsed.task.title ? { title: String(parsed.task.title).slice(0, 200), assignee: String(parsed.task.assignee || '') } : undefined,
+                // Models sometimes put the delegated task in message/target instead of task{}; accept both.
+                task: action === 'delegate' && (parsed.task?.title || parsed.message)
+                    ? { title: String(parsed.task?.title || parsed.message).slice(0, 200), assignee: String(parsed.task?.assignee || parsed.target || '') }
+                    : undefined,
                 meta,
             };
         } catch (e: any) {
