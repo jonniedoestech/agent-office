@@ -31,7 +31,7 @@ describe('task output naming and path safety', () => {
         expect(resolveInside(root, 'a', 'b.md')).toBe(path.join(root, 'a', 'b.md'));
         expect(resolveInside(root, '..', 'x')).toBeNull();
         expect(resolveInside(root, 'a/../../x')).toBeNull();
-        expect(resolveInside(root, String.raw`C:Windowssystem32`)).toBeNull();
+        expect(resolveInside(root, String.raw`C:\Windows\system32`)).toBeNull();
         expect(resolveInside(root, path.resolve('/elsewhere'))).toBeNull();
         expect(resolveInside(root, '.')).toBeNull();
     });

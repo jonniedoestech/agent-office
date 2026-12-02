@@ -5,6 +5,7 @@ import { AgentEditor } from './components/AgentEditor';
 import { SystemLog } from './components/SystemLog';
 import { AgentPulseBoard } from './components/AgentPulseBoard';
 import { OfficeStatusBanner } from './components/OfficeStatusBanner';
+import { TaskCompletedCard } from './components/TaskCompletedCard';
 import { SettingsPanel } from './components/SettingsPanel';
 
 export function App() {
@@ -20,6 +21,7 @@ export function App() {
             <SystemLog />
             <AgentPulseBoard />
             <OfficeStatusBanner />
+            <TaskCompletedCard />
             <SettingsPanel />
         </>
     );

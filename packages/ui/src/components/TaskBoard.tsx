@@ -10,6 +10,7 @@ interface TaskItem {
     model: string;
     result: string;
     questions?: ClarifyQuestion[];
+    hasOutput?: boolean;
 }
 
 interface ClarifyQuestion { q: string; default: string }
@@ -127,8 +128,12 @@ export function TaskBoard() {
                         tier: t.tier || '',
                         model: t.model || '',
                         result: t.result || '',
-                        questions: t.status === 'awaiting_clarification' ? parseQuestions(t.clarify) : undefined
+                        questions: t.status === 'awaiting_clarification' ? parseQuestions(t.clarify) : undefined,
+                        hasOutput: !!t.output_dir && !t.parent_id
                     })));
+                });
+                room.onMessage('task-output', (o: { taskId: number }) => {
+                    setTasks(prev => prev.map(t => (t.id === o?.taskId ? { ...t, hasOutput: true } : t)));
                 });
                 room.onMessage('agents-sync', (agents: RosterEntry[]) => {
                     setRoster(Array.isArray(agents) ? agents : []);
@@ -276,12 +281,24 @@ export function TaskBoard() {
                                         backgroundColor: 'rgba(108,92,231,0.35)', color: '#d6d0ff'
                                     }}>{badge}</span>
                                 )}
+                                {task.hasOutput && (task.status === 'completed' || task.status === 'blocked') && (
+                                    <button
+                                        type="button"
+                                        onClick={() => window.dispatchEvent(new CustomEvent('show-task-output', { detail: { taskId: task.id } }))}
+                                        style={{
+                                            marginLeft: 'auto', background: 'none', border: 'none',
+                                            color: '#00b894', fontSize: '10px', cursor: 'pointer', padding: 0
+                                        }}
+                                    >
+                                        📂 Output
+                                    </button>
+                                )}
                                 {hasResult && (
                                     <button
                                         type="button"
                                         onClick={() => setExpanded(p => ({ ...p, [task.id]: !p[task.id] }))}
                                         style={{
-                                            marginLeft: 'auto', background: 'none', border: 'none',
+                                            marginLeft: task.hasOutput ? 0 : 'auto', background: 'none', border: 'none',
                                             color: '#a29bfe', fontSize: '10px', cursor: 'pointer', padding: 0
                                         }}
                                     >

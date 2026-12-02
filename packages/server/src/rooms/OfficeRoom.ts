@@ -5,7 +5,9 @@ import { ClaudeCliAdapter } from '@agent-office/adapters';
 import { loadConfig, classifyTaskTier, isTier, AgentSpec, Tier, HIGHEST_TIER } from '../config';
 import { TaskRow, AgentProfile } from '../memory/MemoryStore';
 import { ToolExecutor } from '../tools/ToolExecutor';
-import { TaskBrief, renderBrief, sanitizeFileName, taskFolderName } from '../outputs';
+import path from 'path';
+import fs from 'fs';
+import { TaskBrief, renderBrief, sanitizeFileName, taskFolderName, slugify, resolveInside, writeDeliverables, listOutputFiles, resolveOpenTarget, openPath, isSafeToOpen, README_NAME } from '../outputs';
 import { MemoryStore } from '../memory/MemoryStore';
 
 interface HighlightEvent {
@@ -72,6 +74,9 @@ export class OfficeRoom extends Room<OfficeState> {
     /** Task ids waiting at the clarification gate for the user's answers. */
     private awaitingAnswers: Set<number> = new Set();
     private gateRunning: Set<number> = new Set();
+    /** Output settings (SQLite 'settings'): where task folders go and whether to open results automatically. */
+    private outputSettings = { outputRoot: '', autoOpen: true };
+    private lastOpenAt = 0;
     private paths: Map<string, { goal: string; steps: Tile[] }> = new Map();
     private stuckTicks: Map<string, number> = new Map();
     private talkTargets: Map<string, { id: string; until: number }> = new Map();
@@ -127,6 +132,9 @@ export class OfficeRoom extends Room<OfficeState> {
 
         // Initialize memory store
         await this.memoryStore.initialize();
+        this.outputSettings.outputRoot = (await this.memoryStore.getSetting('outputRoot')) || this.defaultOutputRoot();
+        this.outputSettings.autoOpen = (await this.memoryStore.getSetting('autoOpen')) !== 'false';
+        console.log(`[Outputs] root=${this.outputSettings.outputRoot} autoOpen=${this.outputSettings.autoOpen}`);
 
         const config: OfficeConfig = {
             name: options.name || 'Startup HQ',
@@ -218,6 +226,45 @@ export class OfficeRoom extends Room<OfficeState> {
             const tier = classifyTaskTier(this.cfg, title, requestedTier);
             console.log(`[TaskBoard] "${title}" -> ${requestedAgent} (tier ${tier}, direct: no clarification gate)`);
             await this.createAndAssignTask(title, requestedAgent, tier, null, { brief: this.basicBrief(title) });
+        });
+
+        // ─── Output settings and opening results (Feature 5) ───
+        this.onMessage('settings-get', (client) => client.send('settings', this.settingsPayload()));
+        this.onMessage('settings-save', async (client, message) => {
+            try {
+                if (message?.outputRoot !== undefined) {
+                    const raw = String(message.outputRoot ?? '').trim();
+                    if (!raw || raw.length > 400 || raw.includes('\0') || /^\\\\[?.]\\/.test(raw)) throw new Error('Enter a normal folder path.');
+                    const abs = path.resolve(path.dirname(this.defaultOutputRoot()), raw);
+                    await fs.promises.mkdir(abs, { recursive: true });
+                    if (!(await fs.promises.stat(abs)).isDirectory()) throw new Error('That path is not a folder.');
+                    this.outputSettings.outputRoot = abs;
+                    await this.memoryStore.setSetting('outputRoot', abs);
+                }
+                if (message?.autoOpen !== undefined) {
+                    this.outputSettings.autoOpen = !!message.autoOpen;
+                    await this.memoryStore.setSetting('autoOpen', String(this.outputSettings.autoOpen));
+                }
+                this.broadcast('settings', this.settingsPayload());
+            } catch (e: any) {
+                client.send('settings-error', { message: `Could not use that folder: ${String(e?.message || e).slice(0, 160)}` });
+            }
+        });
+        // { taskId, file? }: the client sends only a task id and a file NAME; the server checks everything.
+        this.onMessage('open-output', async (client, message) => {
+            const now = Date.now();
+            if (now - this.lastOpenAt < 500) { client.send('open-output-result', { ok: false, message: 'One moment...' }); return; }
+            this.lastOpenAt = now;
+            const task = await this.memoryStore.getTask(Number(message?.taskId));
+            const rootTask = task?.parent_id ? await this.memoryStore.getTask(task.parent_id) : task;
+            const target = await resolveOpenTarget(rootTask?.output_root || null, rootTask?.output_dir || null, message?.file);
+            if (!target.ok) { client.send('open-output-result', target); return; }
+            openPath(target.path);
+            client.send('open-output-result', { ok: true, message: target.note || `Opened ${target.kind === 'file' ? path.basename(target.path) : 'the output folder'}.` });
+        });
+        this.onMessage('task-output-get', async (client, message) => {
+            const payload = await this.outputPayload(Number(message?.taskId), null);
+            if (payload) client.send('task-output', payload);
         });
 
         // Clarification answers from the Task Board: { taskId, answers?: string[], skip?: boolean }
@@ -1208,6 +1255,7 @@ export class OfficeRoom extends Room<OfficeState> {
             webTools: !!spec.webSearch,
             maxBudgetUsd: spec.webSearch ? W.maxBudgetUsdPerCall : undefined,
             canCallMeeting: !!spec.head && !this.meetingActive,
+            deliverFiles: !!task,
         });
 
         if (decision.errorKind === 'usage_limit') {
@@ -1247,6 +1295,105 @@ export class OfficeRoom extends Room<OfficeState> {
         this.broadcastUsage();
     }
 
+    // ─── OUTPUT FOLDERS (Feature 5): the server writes what text-only agents produce ───
+
+    private defaultOutputRoot(): string {
+        return path.resolve(path.dirname(this.cfg.path), '..', 'outputs'); // <repo>/outputs next to config/
+    }
+
+    private settingsPayload() {
+        return { ...this.outputSettings, defaultOutputRoot: this.defaultOutputRoot() };
+    }
+
+    /** The root task's folder `<outputRoot>/YYYY-MM-DD_HHMM_<slug>/`, created once and recorded on the task. */
+    private async ensureOutputDir(root: TaskRow): Promise<string> {
+        if (root.output_dir && root.output_root) {
+            const ok = resolveInside(root.output_root, path.basename(root.output_dir));
+            if (ok) { await fs.promises.mkdir(ok, { recursive: true }); return ok; }
+        }
+        const base = this.outputSettings.outputRoot;
+        let name = '';
+        try { name = (JSON.parse(root.brief || '{}') as TaskBrief).folder || ''; } catch { /* none */ }
+        if (!/^\d{4}-\d{2}-\d{2}_\d{4}_[a-z0-9-]+$/.test(name)) name = taskFolderName(new Date(), root.title);
+        let dir = resolveInside(base, name)!;
+        for (let n = 2; fs.existsSync(dir) && n < 100; n++) dir = resolveInside(base, `${name}-${n}`)!; // never mix two tasks
+        await fs.promises.mkdir(dir, { recursive: true });
+        await this.memoryStore.updateTask(root.id, { output_dir: dir, output_root: base });
+        root.output_dir = dir; root.output_root = base;
+        return dir;
+    }
+
+    /** Write a completion's files (or the message as Markdown when there are none) into the root task's folder. */
+    private async saveDeliverables(task: TaskRow, d: Decision, webNote: string) {
+        try {
+            const root = task.parent_id ? await this.memoryStore.getTask(task.parent_id) : task;
+            if (!root) return;
+            const dir = await this.ensureOutputDir(root);
+            let files = (d.files || []).filter(f => String(f.content || '').trim());
+            const msg = String(d.message || '').trim();
+            if (!files.length && msg) {
+                const name = task.parent_id ? `part-${task.id}-${slugify(task.title, 30)}.md` : 'result.md';
+                files = [{ name, content: `# ${task.title}\n\n${webNote ? `> ${webNote.trim()}\n\n` : ''}${msg}\n` }];
+            }
+            const written = await writeDeliverables(dir, files);
+            await this.memoryStore.updateTask(task.id, { files: JSON.stringify(written) });
+            if (written.length) console.log(`[Outputs] #${task.id} wrote ${written.join(', ')} -> ${dir}`);
+        } catch (e: any) {
+            console.error(`[Outputs] could not save files for #${task.id}: ${e?.message}`);
+            this.broadcast('chat', { sender: 'System', text: `⚠️ Could not save the files for #${task.id}: ${String(e?.message || e).slice(0, 120)}` });
+        }
+    }
+
+    /** Root task finished: README_SUMMARY.md, the Task Completed card, and (if enabled) open the main deliverable. */
+    private async publishOutput(root: TaskRow, status: 'completed' | 'blocked', summary: string) {
+        try {
+            const dir = await this.ensureOutputDir(root);
+            const children = await this.memoryStore.getChildTasks(root.id);
+            const own: string[] = JSON.parse(root.files || '[]');
+            const files = (await listOutputFiles(dir)).filter(f => f.name !== README_NAME);
+            let brief: TaskBrief | null = null;
+            try { brief = root.brief ? JSON.parse(root.brief) : null; } catch { /* none */ }
+            const who = (id: string | null) => (id ? this.agentSpecs.get(id)?.name || id : 'Unassigned');
+            const size = (n: number) => (n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`);
+            const readme = [
+                `# ${root.title}`, '',
+                `- Task: #${root.id}`, `- Status: ${status}`, `- Finished: ${new Date().toLocaleString()}`,
+                `- Done by: ${who(root.assigned_to)}${children.length ? `, with ${children.map(c => `#${c.id} ${who(c.assigned_to)} (${c.status})`).join(', ')}` : ''}`, '',
+                '## Summary', '', summary.trim() || '(no summary)', '',
+                ...(brief ? ['## Brief', '', renderBrief(brief), ''] : []),
+                '## Files created', '',
+                ...(files.length ? files.map(f => `- \`${f.name}\` (${size(f.size)})${f.safe ? '' : ' - script/program: never opened automatically'}`) : ['- (none)']),
+                '',
+            ].join('\n');
+            await fs.promises.writeFile(path.join(dir, README_NAME), readme, 'utf8');
+
+            let autoOpened: string | null = null;
+            const primary = [...own, ...children.flatMap(c => JSON.parse(c.files || '[]') as string[])].find(n => files.some(f => f.name === n)) || files[0]?.name || null;
+            if (status === 'completed' && this.outputSettings.autoOpen) {
+                // Only safe document/image types open directly; anything else opens the folder (never executed).
+                const target = await resolveOpenTarget(root.output_root, dir, primary && isSafeToOpen(primary) ? primary : undefined);
+                if (target.ok) { openPath(target.path); autoOpened = target.kind === 'file' ? path.basename(target.path) : 'output folder'; }
+            }
+            this.broadcast('chat', { sender: 'System', text: `📂 #${root.id} output saved to ${dir}` });
+            const payload = await this.outputPayload(root.id, autoOpened, status, primary);
+            if (payload) this.broadcast('task-output', payload);
+        } catch (e: any) {
+            console.error(`[Outputs] publish failed for #${root.id}: ${e?.message}`);
+        }
+    }
+
+    private async outputPayload(taskId: number, autoOpened: string | null, status?: string, primary?: string | null) {
+        const root = await this.memoryStore.getTask(taskId);
+        if (!root || !root.output_dir) return null;
+        const files = await listOutputFiles(root.output_dir);
+        const own: string[] = JSON.parse(root.files || '[]');
+        return {
+            taskId: root.id, title: root.title, status: status || root.status, folder: root.output_dir, files,
+            primary: primary ?? own.find(n => files.some(f => f.name === n)) ?? files.find(f => f.name !== README_NAME)?.name ?? null,
+            autoOpened,
+        };
+    }
+
     /** The brief a task works to: its own, or (for a delegated part) its root task's. */
     private async briefTextFor(task: TaskRow): Promise<string | undefined> {
         const root = task.parent_id ? await this.memoryStore.getTask(task.parent_id) : task;
@@ -1283,6 +1430,7 @@ export class OfficeRoom extends Room<OfficeState> {
             const web = d.meta?.toolTurns ? `🔎 Web-sourced (${d.meta.toolTurns} tool call${d.meta.toolTurns > 1 ? 's' : ''}); verify links.\n` : '';
             const result = (web + String(d.message || d.thought || '')).slice(0, this.cfg.limits.maxResultChars);
             if (task) {
+                await this.saveDeliverables(task, d, web);
                 await this.finishTask(id, task.id, task.title, task.created_by, 'completed', result, d.meta?.model || task.model || '');
             } else if (sanitizeSpeech(result)) {
                 this.broadcast('chat', { sender: spec.name, text: `💬 ${sanitizeSpeech(result)}` });
@@ -1303,6 +1451,7 @@ export class OfficeRoom extends Room<OfficeState> {
         this.broadcast('task-update', { id: taskId, agentId, agentName: spec.name, task: title, status, tier: row?.tier, model: row?.model || model, result, createdBy });
         this.broadcast('chat', { sender: spec.name, text: `${status === 'completed' ? '✅' : '⛔'} #${taskId} "${title}" ${status}` });
         const requester = createdBy ? this.agentSpecs.get(createdBy)?.name || createdBy : 'User';
+        if (row && !row.parent_id) await this.publishOutput(row, status, result);
         await this.remember(agentId, `Task #${taskId} "${title}" for ${requester} ${status}: ${result.slice(0, 200)}`, 'task_result', 0.9);
         if (createdBy && this.coreAgents.has(createdBy)) {
             this.coreAgents.get(createdBy)!.receiveMessage({

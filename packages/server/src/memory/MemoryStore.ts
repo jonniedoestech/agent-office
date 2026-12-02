@@ -105,6 +105,11 @@ export class MemoryStore {
                 updated_at TEXT DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS office_layout (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 layout_json TEXT NOT NULL,
@@ -285,6 +290,21 @@ export class MemoryStore {
         if (!this.db) return null;
         const row = await this.db.get('SELECT layout_json FROM office_layout WHERE name = ?', [name]);
         return row ? JSON.parse(row.layout_json) : null;
+    }
+
+    async getSetting(key: string): Promise<string | undefined> {
+        if (!this.db) return undefined;
+        return (await this.db.get('SELECT value FROM settings WHERE key = ?', [key]))?.value;
+    }
+
+    async setSetting(key: string, value: string): Promise<void> {
+        if (!this.db) return;
+        await this.db.run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [key, value]);
+    }
+
+    async getChildTasks(parentId: number): Promise<TaskRow[]> {
+        if (!this.db) return [];
+        return this.db.all('SELECT * FROM tasks WHERE parent_id = ? ORDER BY id ASC', [parentId]);
     }
 
     async close(): Promise<void> {

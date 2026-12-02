@@ -1,8 +1,10 @@
+import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 
 /**
  * Task output folders: naming and path safety. Agents are text-only; the server writes their deliverables.
- * Everything here is pure (no I/O) so it can be unit-tested.
+ * Naming and path checks are pure (unit-tested); the I/O helpers below use them for every write and open.
  */
 
 /** Windows reserved device names (also unsafe as a file or folder name with any extension). */
@@ -84,4 +86,110 @@ export function renderBrief(b: TaskBrief): string {
     if (b.outputFiles.length) lines.push(`Output files expected: ${b.outputFiles.join(', ')}`);
     if (b.folder) lines.push(`Target folder: ${b.folder}`);
     return lines.join('\n');
+}
+
+// ─── I/O: writing deliverables and opening them safely ───
+
+
+/** Agents are text-only, so only text formats are written as-is; anything else is saved as Markdown. */
+const WRITABLE_TEXT = new Set(['.md', '.txt', '.csv', '.json', '.html', '.htm', '.svg', '.xml', '.yaml', '.yml', '.tsv',
+    '.py', '.js', '.ts', '.sh', '.ps1', '.bat', '.sql', '.css', '.ini', '.toml', '.log']);
+const MAX_FILE_CHARS = 200_000;
+const MAX_FILES = 8;
+export const README_NAME = 'README_SUMMARY.md';
+
+export interface OutputFile { name: string; size: number; safe: boolean }
+
+/** Write files into `dir` (never overwriting, never outside it). Returns the names actually written. */
+export async function writeDeliverables(dir: string, files: Array<{ name?: unknown; content?: unknown }>): Promise<string[]> {
+    await fs.promises.mkdir(dir, { recursive: true });
+    const written: string[] = [];
+    for (const [i, f] of files.slice(0, MAX_FILES).entries()) {
+        let name = sanitizeFileName(f?.name) || `file-${i + 1}.md`;
+        const ext = path.extname(name).toLowerCase();
+        if (!WRITABLE_TEXT.has(ext)) name = `${name.slice(0, -ext.length)}.md`;
+        if (name.toLowerCase() === README_NAME.toLowerCase()) name = 'README_agent.md';
+        const content = String(f?.content ?? '').slice(0, MAX_FILE_CHARS);
+        for (let n = 1; n < 100; n++) {
+            const candidate = n === 1 ? name : `${name.slice(0, -path.extname(name).length)}-${n}${path.extname(name)}`;
+            const target = resolveInside(dir, candidate);
+            if (!target) break;
+            try {
+                await fs.promises.writeFile(target, content, { encoding: 'utf8', flag: 'wx' }); // wx: never overwrite
+                written.push(candidate);
+                break;
+            } catch (e: any) {
+                if (e?.code !== 'EEXIST') throw e;
+            }
+        }
+    }
+    return written;
+}
+
+export async function listOutputFiles(dir: string): Promise<OutputFile[]> {
+    try {
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        const out: OutputFile[] = [];
+        for (const e of entries) {
+            if (!e.isFile()) continue;
+            const st = await fs.promises.stat(path.join(dir, e.name));
+            out.push({ name: e.name, size: st.size, safe: isSafeToOpen(e.name) });
+        }
+        return out.sort((a, b) => (a.name === README_NAME ? 1 : b.name === README_NAME ? -1 : a.name.localeCompare(b.name)));
+    } catch {
+        return [];
+    }
+}
+
+const isInside = (root: string, p: string) => {
+    const rel = path.relative(root, p);
+    return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+};
+
+/**
+ * What may be opened for a task: the task folder (a direct child of its output root) or a file directly in it.
+ * Symlinks/junctions are resolved and re-checked. Unsafe file types resolve to the folder instead.
+ */
+export async function resolveOpenTarget(root: string | null, dir: string | null, file?: unknown):
+    Promise<{ ok: true; kind: 'file' | 'folder'; path: string; note?: string } | { ok: false; message: string }> {
+    if (!root || !dir) return { ok: false, message: 'This task has no output folder yet.' };
+    const folder = resolveInside(root, path.basename(dir));
+    if (!folder || folder !== path.resolve(dir)) return { ok: false, message: 'Blocked: the folder is not inside the output root.' };
+    let realRoot: string, realDir: string;
+    try { realRoot = await fs.promises.realpath(root); realDir = await fs.promises.realpath(folder); } catch { return { ok: false, message: 'The output folder no longer exists.' }; }
+    if (!isInside(realRoot, realDir)) return { ok: false, message: 'Blocked: the folder resolves outside the output root.' };
+    if (file === undefined || file === null || file === '') return { ok: true, kind: 'folder', path: realDir };
+    const name = String(file);
+    if (!/^[A-Za-z0-9._-]{1,120}$/.test(name) || name.startsWith('.') || name !== path.basename(name)) {
+        return { ok: false, message: 'Blocked: invalid file name.' };
+    }
+    const target = resolveInside(realDir, name);
+    if (!target) return { ok: false, message: 'Blocked: invalid file name.' };
+    try {
+        const st = await fs.promises.lstat(target);
+        if (!st.isFile()) return { ok: false, message: 'Blocked: not a regular file.' };
+        if (!isInside(realDir, await fs.promises.realpath(target))) return { ok: false, message: 'Blocked: the file resolves outside the folder.' };
+    } catch {
+        return { ok: false, message: 'That file does not exist.' };
+    }
+    if (!isSafeToOpen(name)) return { ok: true, kind: 'folder', path: realDir, note: `${name} is a script or program, so it is never opened; showing its folder instead.` };
+    return { ok: true, kind: 'file', path: target };
+}
+
+/**
+ * Open a file with its default app, or a folder in the file manager. Arguments are passed as an array with no
+ * shell (explorer.exe on Windows, open on macOS, xdg-open on Linux). AGENT_OFFICE_OPEN_DRYRUN=1 only logs.
+ */
+export function openPath(target: string): void {
+    if (process.env.AGENT_OFFICE_OPEN_DRYRUN) { console.log(`[Open] (dry run) ${target}`); return; }
+    const [cmd, args] = process.platform === 'win32' ? ['explorer.exe', [target]]
+        : process.platform === 'darwin' ? ['open', [target]] : ['xdg-open', [target]];
+    try {
+        const child = spawn(cmd, args, { detached: true, stdio: 'ignore', shell: false });
+        child.on('error', e => console.error(`[Open] ${cmd} failed: ${e.message}`));
+        child.unref();
+        console.log(`[Open] ${target}`);
+    } catch (e: any) {
+        console.error(`[Open] could not start ${cmd}: ${e?.message}`);
+    }
 }

@@ -2,18 +2,27 @@ import React, { useEffect, useState } from 'react';
 import { getColyseusRoom } from '../game/Game';
 
 interface OfficeStatus { paused: boolean; reason: string | null; simulated?: boolean; sleeping?: boolean }
+interface OutputSettings { outputRoot: string; autoOpen: boolean; defaultOutputRoot: string }
 
 /** ⚙️ Settings: small panel, bottom-left. Holds the dev toggle for the out-of-credits sleep flow. */
 export function SettingsPanel() {
     const [open, setOpen] = useState(false);
     const [status, setStatus] = useState<OfficeStatus | null>(null);
+    const [settings, setSettings] = useState<OutputSettings | null>(null);
+    const [outputRoot, setOutputRoot] = useState('');
+    const [settingsError, setSettingsError] = useState<string | null>(null);
 
     useEffect(() => {
         const t = setInterval(() => {
             const room = getColyseusRoom();
             if (!room) return;
             room.onMessage('office-status', (s: OfficeStatus) => setStatus(s));
+            room.onMessage('settings', (s: OutputSettings) => {
+                setSettings(s); setOutputRoot(s.outputRoot); setSettingsError(null);
+            });
+            room.onMessage('settings-error', (e: { message: string }) => setSettingsError(e?.message || 'Could not save settings'));
             room.send('sync-request', {});
+            room.send('settings-get', {});
             clearInterval(t);
         }, 500);
         return () => clearInterval(t);
@@ -22,12 +31,19 @@ export function SettingsPanel() {
     const asleep = !!status?.paused && status.reason === 'usage_limit';
     const toggleCredits = () => getColyseusRoom()?.send('dev-credits', { out: !asleep });
 
+    const saveOutputRoot = (value: string) => { setSettingsError(null); getColyseusRoom()?.send('settings-save', { outputRoot: value }); };
+    const resetOutputRoot = () => {
+        if (!settings) return;
+        setOutputRoot(settings.defaultOutputRoot);
+        saveOutputRoot(settings.defaultOutputRoot);
+    };
+
     const btn: React.CSSProperties = {
         padding: '6px 10px', borderRadius: 6, border: 'none', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer', color: 'white',
     };
 
     return (
-        <div style={{ position: 'absolute', left: 20, bottom: 92, zIndex: 12 }}>
+        <div style={{ position: 'absolute', left: 20, bottom: 92, zIndex: 1000 }}>
             {open && (
                 <div style={{
                     position: 'absolute', left: 0, bottom: 38, width: 300, padding: 12, borderRadius: 10,
@@ -35,6 +51,38 @@ export function SettingsPanel() {
                     boxShadow: '0 8px 32px rgba(0,0,0,0.5)', fontSize: '11px'
                 }}>
                     <div style={{ fontWeight: 'bold', fontSize: '13px', marginBottom: 8 }}>⚙️ Settings</div>
+                    <div style={{ borderTop: '1px solid #333', paddingTop: 8, marginBottom: 10 }}>
+                        <div style={{ fontWeight: 'bold', color: '#a29bfe', marginBottom: 4 }}>Output</div>
+                        <div style={{ color: '#aaa', marginBottom: 4 }}>Output folder (absolute or relative path)</div>
+                        <input
+                            type="text" value={outputRoot} disabled={!settings}
+                            onChange={e => setOutputRoot(e.target.value)}
+                            onKeyDown={e => { if (e.key === 'Enter') saveOutputRoot(outputRoot); }}
+                            style={{
+                                width: '100%', boxSizing: 'border-box', padding: '5px 7px', borderRadius: 5, border: '1px solid #555',
+                                backgroundColor: '#11122b', color: 'white', fontSize: '11px', fontFamily: 'monospace'
+                            }}
+                        />
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                            <button type="button" disabled={!settings} onClick={() => saveOutputRoot(outputRoot)} style={{ ...btn, backgroundColor: '#6c5ce7' }}>Save</button>
+                            <button type="button" disabled={!settings} onClick={resetOutputRoot} style={{
+                                background: 'none', border: 'none', color: '#a29bfe', fontSize: '10px', cursor: 'pointer', padding: 0, textDecoration: 'underline'
+                            }}>Reset to default</button>
+                        </div>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, color: '#ddd', cursor: 'pointer' }}>
+                            <input
+                                type="checkbox" checked={!!settings?.autoOpen} disabled={!settings}
+                                onChange={e => {
+                                    const autoOpen = e.target.checked;
+                                    setSettings(s => (s ? { ...s, autoOpen } : s));
+                                    setSettingsError(null);
+                                    getColyseusRoom()?.send('settings-save', { autoOpen });
+                                }}
+                            />
+                            Auto-open output when completed
+                        </label>
+                        {settingsError && <div style={{ color: '#fab1a0', marginTop: 6 }}>{settingsError}</div>}
+                    </div>
                     <div style={{ borderTop: '1px solid #333', paddingTop: 8 }}>
                         <div style={{ fontWeight: 'bold', color: '#fdcb6e', marginBottom: 4 }}>Developer</div>
                         <div style={{ color: '#aaa', marginBottom: 6 }}>
