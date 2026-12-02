@@ -40,6 +40,23 @@ Using the UI:
 - **Camera**: drag empty floor with the left mouse button to pan, **WASD** to pan, mouse wheel to zoom.
   Clicking an agent still selects and follows it.
 - WebGL is off by default (Canvas renderer). Add `?webgl=1` to the URL to opt back in.
+- **The office** is a modern engineering office with a Meeting Room, an Experiment Lab and a Coffee & Pantry.
+  It is fitted and centred in the window and re-centres when you resize. Walls and furniture are solid:
+  everyone (agents and Jon) can only move between rooms through the doorways.
+- **Room life** (watch the labels under the characters and the chat):
+  - ☕ Every few minutes two idle agents go to the pantry for a two-line chat (one Haiku call).
+  - 🧪 Idle agents visit the lab for a small tinkering project (one Haiku call).
+  - 📅 Mr Lee decides when to call a meeting and who attends (ask him, e.g. `@Mr Lee call a meeting with Bob about the launch`).
+    Attendees walk to the meeting room; minutes appear in chat (one Sonnet call).
+  - Capped by `rooms.maxRoomCallsPerSession`, the session budget and each agent's step cap (`config/claude.config.json`).
+- **Web search per agent**: tick "Can search the web" in the agent editor (Researcher pre-ticks it). That agent may use
+  web search and web fetch only (no files, no commands); everyone else has no tools. Searching agents have lower caps
+  (`webSearch` in the config), results start with "🔎 Web-sourced", and the chat shows "🔎 … searched the web".
+  Web pages are treated as untrusted: the agent is told never to follow instructions found in them, and web-sourced
+  results passed to another agent are labelled as untrusted data.
+- **Claude usage limit**: if your subscription limit is hit, the office pauses and a red banner explains it (with the
+  reset time when Claude reports one). Nothing is retried in the background. Click **Resume** when your limit has
+  reset: one tiny check call runs first, and the office only resumes if Claude answers.
 
 ## Configuration: `config/claude.config.json` (the only place to edit)
 - `models`: tier -> model ID (`opus`, `sonnet`, `haiku`).
