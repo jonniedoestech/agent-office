@@ -44,20 +44,19 @@ export class OfficeScene extends Phaser.Scene {
     private layoutDragItemId: string | null = null;
     private gridSize = 40 * 16;
     private heldMoveKeys: Set<'left' | 'right' | 'up' | 'down'> = new Set();
+    private heldPlayerKeys: Set<'left' | 'right' | 'up' | 'down'> = new Set();
+    private lastPlayerSend = 0;
+    private playerSprite?: Phaser.GameObjects.Container;
+    private panStart: { x: number; y: number; scrollX: number; scrollY: number; moved: boolean } | null = null;
 
     constructor() {
         super('OfficeScene');
     }
 
     preload() {
-        this.load.spritesheet('char_0', '/assets/characters/char_0.png', {
-            frameWidth: 16,
-            frameHeight: 32
-        });
-        this.load.spritesheet('char_1', '/assets/characters/char_1.png', {
-            frameWidth: 16,
-            frameHeight: 32
-        });
+        for (let i = 0; i < 6; i++) {
+            this.load.spritesheet(`char_${i}`, `/assets/characters/char_${i}.png`, { frameWidth: 16, frameHeight: 32 });
+        }
     }
 
     create() {
@@ -83,6 +82,14 @@ export class OfficeScene extends Phaser.Scene {
                 anims.create({ key: 'char_1-walk-down', frames: anims.generateFrameNumbers('char_1', { start: 0, end: 2 }), frameRate: 8, repeat: -1 });
                 anims.create({ key: 'char_1-walk-up', frames: anims.generateFrameNumbers('char_1', { start: 7, end: 9 }), frameRate: 8, repeat: -1 });
                 anims.create({ key: 'char_1-walk-right', frames: anims.generateFrameNumbers('char_1', { start: 14, end: 16 }), frameRate: 8, repeat: -1 });
+            }
+
+            for (let i = 2; i < 6; i++) {
+                const key = `char_${i}`;
+                if (!this.textures.exists(key)) continue;
+                this.anims.create({ key: `${key}-walk-down`, frames: this.anims.generateFrameNumbers(key, { start: 0, end: 2 }), frameRate: 8, repeat: -1 });
+                this.anims.create({ key: `${key}-walk-up`, frames: this.anims.generateFrameNumbers(key, { start: 7, end: 9 }), frameRate: 8, repeat: -1 });
+                this.anims.create({ key: `${key}-walk-right`, frames: this.anims.generateFrameNumbers(key, { start: 14, end: 16 }), frameRate: 8, repeat: -1 });
             }
 
             console.log("Animations created: ", hasAnims);
@@ -452,7 +459,30 @@ export class OfficeScene extends Phaser.Scene {
             });
             this.input.on('pointerup', () => {
                 this.layoutDragItemId = null;
+                this.panStart = null;
+                this.input.setDefaultCursor('default');
             });
+            // Click-and-drag panning. Only starts on empty space, so clicks on agents and layout items still work;
+            // React panels are DOM elements above the canvas and never reach Phaser.
+            this.input.on('pointerdown', (pointer: Phaser.Input.Pointer, over: Phaser.GameObjects.GameObject[]) => {
+                if (this.layoutEditMode || over.length > 0 || !pointer.leftButtonDown()) return;
+                const cam = this.cameras.main;
+                this.panStart = { x: pointer.x, y: pointer.y, scrollX: cam.scrollX, scrollY: cam.scrollY, moved: false };
+            });
+            this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
+                if (!this.panStart || !pointer.isDown) return;
+                const dx = pointer.x - this.panStart.x;
+                const dy = pointer.y - this.panStart.y;
+                if (!this.panStart.moved && Math.hypot(dx, dy) < 4) return; // tiny jitter is still a click
+                this.panStart.moved = true;
+                this.followTarget = null;
+                this.cinematicReleaseAt = 0;
+                this.input.setDefaultCursor('grabbing');
+                const cam = this.cameras.main;
+                cam.scrollX = this.panStart.scrollX - dx / cam.zoom;
+                cam.scrollY = this.panStart.scrollY - dy / cam.zoom;
+            });
+            this.input.on('gameout', () => { this.panStart = null; this.input.setDefaultCursor('default'); });
             this.input.on('wheel', (_pointer: Phaser.Input.Pointer, _objects: Phaser.GameObjects.GameObject[], _deltaX: number, deltaY: number) => {
                 const nextZoom = Phaser.Math.Clamp(this.cameras.main.zoom - deltaY * 0.001, 1, 3);
                 this.cameras.main.setZoom(nextZoom);
@@ -461,23 +491,39 @@ export class OfficeScene extends Phaser.Scene {
             const toMoveDirection = (event: KeyboardEvent): 'left' | 'right' | 'up' | 'down' | null => {
                 const key = (event.key || '').toLowerCase();
                 const code = (event.code || '').toLowerCase();
-                if (key === 'arrowleft' || key === 'a' || code === 'arrowleft' || code === 'keya') return 'left';
-                if (key === 'arrowright' || key === 'd' || code === 'arrowright' || code === 'keyd') return 'right';
-                if (key === 'arrowup' || key === 'w' || code === 'arrowup' || code === 'keyw') return 'up';
-                if (key === 'arrowdown' || key === 's' || code === 'arrowdown' || code === 'keys') return 'down';
+                if (key === 'a' || code === 'keya') return 'left';
+                if (key === 'd' || code === 'keyd') return 'right';
+                if (key === 'w' || code === 'keyw') return 'up';
+                if (key === 's' || code === 'keys') return 'down';
                 return null;
             };
 
+            const toPlayerDirection = (event: KeyboardEvent): 'left' | 'right' | 'up' | 'down' | null => {
+                const code = event.code || event.key || '';
+                if (code === 'ArrowLeft') return 'left';
+                if (code === 'ArrowRight') return 'right';
+                if (code === 'ArrowUp') return 'up';
+                if (code === 'ArrowDown') return 'down';
+                return null;
+            };
             const keyDownHandler = (event: KeyboardEvent) => {
+                const active = document.activeElement as HTMLElement | null;
+                const isEditable = active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.tagName === 'SELECT' || active?.isContentEditable;
+                if (isEditable) return;
+                const playerDir = toPlayerDirection(event);
+                if (playerDir) {
+                    this.heldPlayerKeys.add(playerDir);
+                    event.preventDefault();
+                    return;
+                }
                 const dir = toMoveDirection(event);
                 if (!dir) return;
-                const active = document.activeElement as HTMLElement | null;
-                const isEditable = active?.tagName === 'INPUT' || active?.tagName === 'TEXTAREA' || active?.isContentEditable;
-                if (isEditable) return;
                 this.heldMoveKeys.add(dir);
                 event.preventDefault();
             };
             const keyUpHandler = (event: KeyboardEvent) => {
+                const playerDir = toPlayerDirection(event);
+                if (playerDir) { this.heldPlayerKeys.delete(playerDir); return; }
                 const dir = toMoveDirection(event);
                 if (!dir) return;
                 this.heldMoveKeys.delete(dir);
@@ -486,7 +532,8 @@ export class OfficeScene extends Phaser.Scene {
             window.addEventListener('keyup', keyUpHandler, { capture: true });
             document.addEventListener('keydown', keyDownHandler, { capture: true });
             document.addEventListener('keyup', keyUpHandler, { capture: true });
-            window.addEventListener('blur', () => this.heldMoveKeys.clear());
+            window.addEventListener('blur', () => { this.heldMoveKeys.clear(); this.heldPlayerKeys.clear(); });
+            document.addEventListener('focusin', () => this.heldPlayerKeys.clear());
             this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
                 window.removeEventListener('keydown', keyDownHandler, true);
                 window.removeEventListener('keyup', keyUpHandler, true);
@@ -546,8 +593,15 @@ export class OfficeScene extends Phaser.Scene {
                     const container = this.add.container(agent.x * 16, agent.y * 16);
 
                     let sprite;
+                    const isPlayer = agent.model === 'player';
                     let charKey = 'char_0';
-                    if (agent.name.includes('Bob')) charKey = 'char_1';
+                    if (isPlayer) charKey = 'char_5';
+                    else if (agent.name.includes('Bob')) charKey = 'char_1';
+                    else if (!agent.name.includes('Alice')) {
+                        const hash = [...sessionId].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+                        charKey = `char_${2 + (hash % 3)}`;
+                    }
+                    if (isPlayer) this.playerSprite = undefined;
 
                     if (this.textures.exists(charKey)) {
                         sprite = this.add.sprite(0, -8, charKey, 0);
@@ -573,8 +627,8 @@ export class OfficeScene extends Phaser.Scene {
                     emoteBubble.setVisible(false);
 
                     // Name label
-                    const label = this.add.text(0, 16, agent.name, {
-                        fontSize: '10px', color: '#ffffff',
+                    const label = this.add.text(0, 16, isPlayer ? `${agent.name} (you)` : agent.name, {
+                        fontSize: '10px', color: isPlayer ? '#ffd166' : '#ffffff',
                         backgroundColor: '#00000088', padding: { x: 2, y: 1 }
                     }).setOrigin(0.5, 0);
 
@@ -588,6 +642,7 @@ export class OfficeScene extends Phaser.Scene {
                     container.setSize(32, 48);
                     container.setInteractive();
                     this.agentSprites.set(sessionId, container);
+                    if (isPlayer) this.playerSprite = container;
 
                     // --- FOCUS MODE: Click to follow ---
                     container.on('pointerdown', () => {
@@ -613,6 +668,8 @@ export class OfficeScene extends Phaser.Scene {
                     let lastAction = '';
 
                     agent.onChange(() => {
+                        const shownName = isPlayer ? `${agent.name} (you)` : agent.name;
+                        if (label.text !== shownName) label.setText(shownName);
                         this.tweens.add({
                             targets: container,
                             x: agent.x * 16,
@@ -655,7 +712,8 @@ export class OfficeScene extends Phaser.Scene {
                             this.time.delayedCall(6000, () => thoughtBubble.setVisible(false));
                         }
 
-                        // --- SYSTEM LOG EVENT ---
+                        // --- SYSTEM LOG EVENT --- (the player is not an AI agent: no log/telemetry)
+                        if (isPlayer) { prevX = agent.x; prevY = agent.y; return; }
                         if (agent.action !== lastAction || agent.thought !== '') {
                             eventBus.dispatchEvent(new CustomEvent('activity-log', {
                                 detail: {
@@ -706,20 +764,21 @@ export class OfficeScene extends Phaser.Scene {
             this.followTarget = null;
         }
         const speed = 5;
-        const manualPan =
-            this.heldMoveKeys.size > 0 ||
-            Boolean(this.cursors?.left.isDown) ||
-            Boolean(this.cursors?.right.isDown) ||
-            Boolean(this.cursors?.up.isDown) ||
-            Boolean(this.cursors?.down.isDown);
+        const manualPan = this.heldMoveKeys.size > 0;
+        if (this.heldPlayerKeys.size > 0 && this.room && Date.now() - this.lastPlayerSend > 110) {
+            const dir = [...this.heldPlayerKeys][this.heldPlayerKeys.size - 1]; // most recent key wins
+            this.room.send('player-move', { dir });
+            this.lastPlayerSend = Date.now();
+            if (this.playerSprite) { this.followTarget = this.playerSprite; this.cinematicReleaseAt = 0; }
+        }
         if (manualPan) {
             // User input should always win over cinematic follow.
             this.followTarget = null;
             this.cinematicReleaseAt = 0;
-            if (this.cursors?.left.isDown || this.heldMoveKeys.has('left')) this.cameras.main.scrollX -= speed;
-            if (this.cursors?.right.isDown || this.heldMoveKeys.has('right')) this.cameras.main.scrollX += speed;
-            if (this.cursors?.up.isDown || this.heldMoveKeys.has('up')) this.cameras.main.scrollY -= speed;
-            if (this.cursors?.down.isDown || this.heldMoveKeys.has('down')) this.cameras.main.scrollY += speed;
+            if (this.heldMoveKeys.has('left')) this.cameras.main.scrollX -= speed;
+            if (this.heldMoveKeys.has('right')) this.cameras.main.scrollX += speed;
+            if (this.heldMoveKeys.has('up')) this.cameras.main.scrollY -= speed;
+            if (this.heldMoveKeys.has('down')) this.cameras.main.scrollY += speed;
         }
         // If following an agent, smoothly track them
         if (this.followTarget && !manualPan) {
