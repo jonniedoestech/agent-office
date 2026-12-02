@@ -16,6 +16,19 @@ export interface CompletionRequest {
     tools?: ToolDefinition[];
     temperature?: number;
     maxTokens?: number;
+    /** Allow ONLY web search + web fetch for this call (no files, no commands). Default: no tools. */
+    webTools?: boolean;
+    /** Per-call budget cap override (USD, notional). */
+    maxBudgetUsd?: number;
+}
+
+/** Thrown when the provider reports the subscription/usage limit is reached. Never retry automatically. */
+export class UsageLimitError extends Error {
+    readonly kind = 'usage_limit';
+    constructor(message: string, public readonly resetAt: string | null = null) {
+        super(message);
+        this.name = 'UsageLimitError';
+    }
 }
 
 export interface CompletionResponse {
@@ -27,6 +40,8 @@ export interface CompletionResponse {
     model?: string;
     /** Notional cost reported by the provider, used as a budget proxy. */
     costUsd?: number;
+    /** Tool round-trips used (web search/fetch), 0 when no tools ran. */
+    toolTurns?: number;
 }
 
 export interface InferenceAdapter {

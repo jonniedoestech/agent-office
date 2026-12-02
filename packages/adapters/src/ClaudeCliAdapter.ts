@@ -2,7 +2,22 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { InferenceAdapter, CompletionRequest, CompletionResponse } from '@agent-office/core';
+import { InferenceAdapter, CompletionRequest, CompletionResponse, UsageLimitError } from '@agent-office/core';
+
+/** Patterns the CLI uses when the claude.ai subscription limit is hit (not the per-call --max-budget-usd cap). */
+const USAGE_LIMIT_RE = /usage limit|hit your limit|limit reached|limit will reset|rate[_ ]?limit|too many requests|\b429\b/i;
+
+export function classifyCliError(json: any): UsageLimitError | null {
+    const text = [json?.result, json?.terminal_reason, json?.error, json?.api_error_status].filter(Boolean).join(' ');
+    if (/budget/i.test(text) && !/usage limit|hit your limit/i.test(text)) return null;
+    if (!(USAGE_LIMIT_RE.test(text) || Number(json?.api_error_status) === 429)) return null;
+    // Older CLIs: "Claude AI usage limit reached|<epoch seconds>"; newer: "... resets 5pm (Asia/Singapore)".
+    const raw = String(json?.result || '');
+    const epoch = raw.match(/\|(\d{10})\b/);
+    const resets = raw.match(/resets?\s+([^.\n]+)/i);
+    const resetAt = epoch ? new Date(Number(epoch[1]) * 1000).toISOString() : resets ? resets[1].trim() : null;
+    return new UsageLimitError(raw.split('|')[0].trim() || 'Claude usage limit reached', resetAt);
+}
 
 export interface ClaudeCliOptions {
     /** CLI binary name or absolute path. Default: 'claude' (resolved via PATH; claude.exe on Windows). */
@@ -13,6 +28,8 @@ export interface ClaudeCliOptions {
     timeoutMs?: number;
     /** Passed to --max-budget-usd on every call (hard per-call cap). */
     maxBudgetUsdPerCall?: number;
+    /** Extra args placed before the CLI flags (e.g. a script path when bin is node). Default none. */
+    binArgs?: string[];
 }
 
 /**
@@ -30,12 +47,14 @@ export class ClaudeCliAdapter implements InferenceAdapter {
     private readonly concurrency: number;
     private readonly timeoutMs: number;
     private readonly maxBudget: number;
+    private readonly binArgs: string[];
 
     constructor(opts: ClaudeCliOptions = {}) {
         this.bin = opts.bin || 'claude';
         this.concurrency = Math.max(1, opts.concurrency ?? 2);
         this.timeoutMs = opts.timeoutMs ?? 120_000;
         this.maxBudget = opts.maxBudgetUsdPerCall ?? 0.5;
+        this.binArgs = opts.binArgs || [];
     }
 
     static cleanEnv(src: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -78,17 +97,21 @@ export class ClaudeCliAdapter implements InferenceAdapter {
             ? convo[0].content
             : convo.map(m => `${m.role === 'assistant' ? 'Assistant' : 'User'}: ${m.content}`).join('\n\n');
 
+        // Tools are off unless the caller opts into web-only tools for this call.
+        const tools = request.webTools ? 'WebSearch,WebFetch' : '';
         const args = [
+            ...this.binArgs,
             '-p',
             '--model', request.model,
             '--output-format', 'json',
             '--system-prompt', system || 'You are a helpful assistant.',
-            '--tools', '',
+            '--tools', tools,
+            ...(request.webTools ? ['--allowedTools', tools] : []),
             '--setting-sources', '',
             '--strict-mcp-config',
             '--no-session-persistence',
             '--disable-slash-commands',
-            '--max-budget-usd', String(this.maxBudget),
+            '--max-budget-usd', String(request.maxBudgetUsd ?? this.maxBudget),
         ];
 
         await this.acquire();
@@ -99,9 +122,13 @@ export class ClaudeCliAdapter implements InferenceAdapter {
             try {
                 json = JSON.parse(raw);
             } catch {
+                const limit = classifyCliError({ result: raw });
+                if (limit) throw limit;
                 throw new Error(`claude CLI returned non-JSON output: ${raw.slice(0, 200)}`);
             }
             if (json.is_error) {
+                const limit = classifyCliError(json);
+                if (limit) throw limit;
                 throw new Error(`claude CLI error: ${json.result || json.terminal_reason || 'unknown'}`);
             }
             const u = json.usage || {};
@@ -115,6 +142,7 @@ export class ClaudeCliAdapter implements InferenceAdapter {
                 latency: Date.now() - start,
                 model: models[0] || request.model,
                 costUsd: Number(json.total_cost_usd || 0),
+                toolTurns: Math.max(0, Number(json.num_turns || 1) - 1),
             };
         } finally {
             this.release();
@@ -147,7 +175,7 @@ export class ClaudeCliAdapter implements InferenceAdapter {
                 clearTimeout(timer);
                 // The CLI prints a JSON result even on auth/API errors (exit code 1), so prefer stdout.
                 if (out.trim()) resolve(out.trim());
-                else reject(new Error(`claude CLI produced no output. stderr: ${err.slice(0, 300)}`));
+                else reject(classifyCliError({ result: err }) || new Error(`claude CLI produced no output. stderr: ${err.slice(0, 300)}`));
             });
             child.stdin.end(stdin, 'utf8');
         });
