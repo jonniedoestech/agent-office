@@ -2,8 +2,7 @@
   "name": "agent-office",
   "private": true,
   "workspaces": [
-    "packages/*",
-    "examples/*"
+    "packages/*"
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
@@ -11,7 +10,8 @@
     "lint": "eslint . --ext .ts,.tsx",
     "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,md}\"",
     "dev": "npm run dev --workspaces --if-present",
-    "start": "sh -c 'npm run start --workspace=@agent-office/server & SERVER_PID=$!; npm run dev --workspace=@agent-office/ui; kill $SERVER_PID'"
+    "start": "node scripts/start.mjs",
+    "test:claude": "node scripts/claude-smoke.mjs"
   },
   "devDependencies": {
     "typescript": "^5.4.2",
