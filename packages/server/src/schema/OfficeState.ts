@@ -13,6 +13,8 @@ export class AgentState extends Schema {
     @type('number') reputation: number;
     @type('number') riskLevel: number;
     @type('number') momentum: number;
+    @type('string') model: string;
+    @type('number') steps: number;
 
     constructor(id: string, name: string) {
         super();
@@ -28,6 +30,8 @@ export class AgentState extends Schema {
         this.reputation = 0.5;
         this.riskLevel = 0.2;
         this.momentum = 0.4;
+        this.model = '';
+        this.steps = 0;
     }
 }
 

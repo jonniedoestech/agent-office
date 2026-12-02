@@ -1,7 +1,9 @@
 import { Room, Client } from 'colyseus';
 import { OfficeState } from '../schema/OfficeState';
-import { Agent, Office, OfficeConfig, ConversationMessage } from '@agent-office/core';
-import { OllamaAdapter } from '@agent-office/adapters';
+import { Agent, Office, OfficeConfig, Decision, MemoryEntry } from '@agent-office/core';
+import { ClaudeCliAdapter } from '@agent-office/adapters';
+import { loadConfig, classifyTaskTier, isTier, AgentSpec, Tier } from '../config';
+import { TaskRow } from '../memory/MemoryStore';
 import { ToolExecutor } from '../tools/ToolExecutor';
 import { MemoryStore } from '../memory/MemoryStore';
 
@@ -30,8 +32,22 @@ export class OfficeRoom extends Room<OfficeState> {
     private demoTickCount = 0;
     private coreAgents: Map<string, Agent> = new Map();
     private thinkingLocks: Map<string, boolean> = new Map();
-    private ollamaAdapter = new OllamaAdapter('http://localhost:11434');
-    private hireCount = 0; // Counter for generating unique IDs
+    private cfg = loadConfig();
+    private adapter = new ClaudeCliAdapter({
+        bin: this.cfg.claudeBin,
+        concurrency: this.cfg.limits.concurrency,
+        timeoutMs: this.cfg.limits.callTimeoutMs,
+        maxBudgetUsdPerCall: this.cfg.limits.maxBudgetUsdPerCall,
+    });
+    private agentSpecs: Map<string, AgentSpec> = new Map();
+    private taskQueues: Map<string, number[]> = new Map();
+    private taskTitles: Map<number, string> = new Map();
+    private steps: Map<string, number> = new Map();
+    private lastThink: Map<string, number> = new Map();
+    private summaries: Map<string, string> = new Map();
+    private capNotified: Set<string> = new Set();
+    private usage = { calls: 0, costUsd: 0, byModel: {} as Record<string, { calls: number; inTok: number; outTok: number }> };
+    private paused = false;
     private toolExecutor = new ToolExecutor();
     private memoryStore = new MemoryStore();
     private sessionId = `session_${Date.now()}`;
@@ -81,51 +97,43 @@ export class OfficeRoom extends Room<OfficeState> {
         };
         this.office = new Office(config);
 
-        // Setup Core Agents with AI capabilities
-        const setupCoreAgent = async (id: string, name: string, role: string, x: number, y: number) => {
-            this.state.createAgent(id, name);
-            const state = this.state.agents.get(id);
-            if (state) { state.x = x; state.y = y; }
+        // Setup agents from config/claude.config.json (roster, tiers, briefs)
+        console.log(`[Claude] Config: ${this.cfg.path}`);
+        console.log(`[Claude] Tiers: ${Object.entries(this.cfg.models).map(([t, m]) => `${t}=${m}`).join(', ')}`);
+        for (const spec of this.cfg.agents) {
+            this.agentSpecs.set(spec.id, spec);
+            this.state.createAgent(spec.id, spec.name);
+            const st = this.state.agents.get(spec.id);
+            if (st) { st.x = spec.x; st.y = spec.y; st.model = this.cfg.models[spec.tier]; }
 
             const coreAgent = new Agent({
-                id, name, role, avatar: 'sprite.png',
-                inference: {
-                    provider: 'ollama',
-                    model: 'llama3.2:latest',
-                    systemPrompt: `You are ${name}, a ${role} in a virtual office. Be social, do your work, and collaborate with colleagues. Keep thoughts SHORT.`,
-                },
+                id: spec.id, name: spec.name, role: spec.role, avatar: 'sprite.png',
+                inference: { provider: 'claude-cli', tier: spec.tier, model: this.cfg.models[spec.tier], systemPrompt: spec.brief },
                 personality: {
                     traits: { openness: 0.8, conscientiousness: 0.9, extraversion: 0.6, agreeableness: 0.7, neuroticism: 0.1 },
-                    communicationStyle: role === 'Engineer' ? 'technical' : 'casual',
+                    communicationStyle: spec.role === 'Engineer' ? 'technical' : 'casual',
                     workHours: { start: '09:00', end: '17:00' },
                     breakFrequency: 120
                 },
-                capabilities: [
-                    { name: 'code_execute', description: 'Execute JavaScript code' },
-                    { name: 'web_search', description: 'Search the web for information' },
-                    { name: 'write_note', description: 'Write a note or memo' },
-                    { name: 'create_task', description: 'Create a task and assign it to yourself or another agent' },
-                    { name: 'hire_agent', description: 'Hire a new team member (intern, developer, designer). Params: { name: string, role: string }' }
-                ],
-                memory: { shortTermLimit: 50 }
+                capabilities: [],
+                memory: { shortTermLimit: 20 }
             });
-
-            coreAgent.setInferenceAdapter(this.ollamaAdapter);
+            coreAgent.setInferenceAdapter(this.adapter);
             await coreAgent.initialize();
+            this.coreAgents.set(spec.id, coreAgent);
+            this.thinkingLocks.set(spec.id, false);
+            this.steps.set(spec.id, 0);
+            this.taskQueues.set(spec.id, []);
+            this.summaries.set(spec.id, (await this.memoryStore.getSummary(spec.id)).summary);
+            if (!this.furnitureTargets[`${spec.id}-desk`]) this.furnitureTargets[`${spec.id}-desk`] = { x: spec.x, y: spec.y, type: 'desk' };
+            console.log(`[Claude] Agent ${spec.name} (${spec.role}) default tier=${spec.tier}`);
+        }
 
-            // Load persistent memories from previous sessions
-            const previousMemories = await this.memoryStore.loadMemories(id, 20);
-            if (previousMemories.length > 0) {
-                coreAgent.loadMemories(previousMemories);
-                console.log(`[${name}] Loaded ${previousMemories.length} memories from previous sessions`);
-            }
+        // Resume open tasks persisted from a previous run.
+        for (const t of await this.memoryStore.getOpenTasks()) {
+            if (t.assigned_to && this.coreAgents.has(t.assigned_to)) this.enqueueTask(t.assigned_to, t.id, t.title);
+        }
 
-            this.coreAgents.set(id, coreAgent);
-            this.thinkingLocks.set(id, false);
-        };
-
-        await setupCoreAgent('alice', 'Alice', 'Engineer', 10, 10);
-        await setupCoreAgent('bob', 'Bob', 'Product Manager', 20, 15);
         this.rebuildRelationshipGraph();
         const savedLayout = await this.memoryStore.loadLayout('default');
         this.currentLayout = Array.isArray(savedLayout) ? savedLayout : [];
@@ -137,8 +145,14 @@ export class OfficeRoom extends Room<OfficeState> {
         });
 
         this.onMessage('chat', (client, message) => {
-            console.log(`Chat from ${client.sessionId}: ${message.text}`);
-            this.broadcast('chat', { sender: 'User', text: message.text });
+            const text = String(message?.text || '').slice(0, 1000);
+            this.broadcast('chat', { sender: 'User', text });
+            // "@Name message" talks to an agent directly.
+            const m = text.match(/^@(\w+)\s+([\s\S]+)/);
+            const targetId = m ? this.findAgentIdByName(m[1]) : undefined;
+            if (targetId) {
+                this.coreAgents.get(targetId)!.receiveMessage({ from: 'User', to: this.agentSpecs.get(targetId)!.name, content: m![2], timestamp: this.state.officeTime });
+            }
         });
 
         this.onMessage('start-scenario', (client, message) => {
@@ -152,36 +166,24 @@ export class OfficeRoom extends Room<OfficeState> {
             this.applyChaosEvent(eventName);
         });
 
-        // UI-driven task assignment
-        this.onMessage('assign-task', (client, message) => {
-            const { title, agentId } = message;
-            console.log(`[TaskBoard] Assigning "${title}" to ${agentId || 'auto'}`);
+        // UI-driven task assignment: { title, agentId?, tier? }
+        this.onMessage('assign-task', async (client, message) => {
+            const title = String(message?.title || '').trim().slice(0, 300);
+            if (!title) return;
+            const tier = classifyTaskTier(this.cfg, title, message?.tier);
+            const targetId = message?.agentId && this.coreAgents.has(message.agentId) ? String(message.agentId) : this.autoAssignAgent(tier);
+            console.log(`[TaskBoard] "${title}" -> ${targetId} (tier ${tier})`);
+            await this.createAndAssignTask(title, targetId, tier, null);
+        });
 
-            // Pick agent: explicit or auto-assign to least busy
-            const targetId = agentId || this.autoAssignAgent();
-            const agent = this.coreAgents.get(targetId);
-            const agentState = this.state.agents.get(targetId);
-
-            if (agent && agentState) {
-                agent.currentTask = title;
-                agentState.currentTask = title;
-                agentState.action = 'work';
-
-                // Persist task
-                this.memoryStore.createTask(title, targetId);
-
-                this.broadcast('chat', {
-                    sender: 'System',
-                    text: `📋 Task "${title}" assigned to ${agentState.name}`
-                });
-
-                this.broadcast('task-update', {
-                    agentId: targetId,
-                    agentName: agentState.name,
-                    task: title,
-                    status: 'in_progress'
-                });
-            }
+        // Resume after the step/budget caps paused the office.
+        this.onMessage('reset-budget', () => {
+            this.paused = false;
+            this.capNotified.clear();
+            this.usage = { calls: 0, costUsd: 0, byModel: {} };
+            this.steps.forEach((_, id) => { this.steps.set(id, 0); const s = this.state.agents.get(id); if (s) s.steps = 0; });
+            this.broadcast('chat', { sender: 'System', text: '▶️ Budget and step counters reset. Agents resumed.' });
+            this.broadcastUsage();
         });
 
         // Save office layout from editor
@@ -198,12 +200,245 @@ export class OfficeRoom extends Room<OfficeState> {
         this.setSimulationInterval((delta) => this.update(delta), 100);
     }
 
-    private autoAssignAgent(): string {
-        // Pick the agent with no current task, or the first one
-        for (const [id, agent] of this.coreAgents) {
-            if (!agent.currentTask) return id;
+    /** Auto-assign: opus-tier work goes to a manager; otherwise the least-busy non-manager. */
+    private autoAssignAgent(tier: Tier): string {
+        const specs = [...this.agentSpecs.values()];
+        const manager = specs.find(s => s.manager) || specs[0];
+        if (tier === 'opus') return manager.id;
+        const workers = specs.filter(s => !s.manager);
+        if (workers.length === 0) return manager.id;
+        workers.sort((a, b) => (this.taskQueues.get(a.id)?.length || 0) - (this.taskQueues.get(b.id)?.length || 0));
+        return workers[0].id;
+    }
+
+    private enqueueTask(agentId: string, taskId: number, title: string) {
+        const q = this.taskQueues.get(agentId) || [];
+        if (!q.includes(taskId)) q.push(taskId);
+        this.taskQueues.set(agentId, q);
+        this.taskTitles.set(taskId, title);
+        this.refreshCurrentTask(agentId);
+    }
+
+    private dequeueTask(agentId: string, taskId: number) {
+        const q = (this.taskQueues.get(agentId) || []).filter(id => id !== taskId);
+        this.taskQueues.set(agentId, q);
+        this.refreshCurrentTask(agentId);
+    }
+
+    private refreshCurrentTask(agentId: string) {
+        const head = this.taskQueues.get(agentId)?.[0];
+        const title = head ? this.taskTitles.get(head) || '' : '';
+        const agent = this.coreAgents.get(agentId);
+        const st = this.state.agents.get(agentId);
+        if (agent) agent.currentTask = title;
+        if (st) { st.currentTask = title; if (!title) st.action = 'idle'; }
+    }
+
+    private async createAndAssignTask(title: string, agentId: string, tier: Tier, createdBy: string | null) {
+        const id = await this.memoryStore.createTask(title, agentId, tier, createdBy);
+        this.enqueueTask(agentId, id, title);
+        const name = this.agentSpecs.get(agentId)?.name || agentId;
+        const by = createdBy ? this.agentSpecs.get(createdBy)?.name || createdBy : 'User';
+        this.broadcast('chat', { sender: 'System', text: `📋 #${id} "${title}" -> ${name} [${tier}] (by ${by})` });
+        this.broadcast('task-update', { id, agentId, agentName: name, task: title, status: 'in_progress', tier, createdBy });
+        return id;
+    }
+
+    private findAgentIdByName(name?: string): string | undefined {
+        const n = (name || '').trim().toLowerCase();
+        for (const [id, s] of this.agentSpecs) if (s.name.toLowerCase() === n || id === n) return id;
+        return undefined;
+    }
+
+    /** Event-driven: an agent only thinks when it has a task or unread messages, within step/budget caps. */
+    private maybeThink(id: string) {
+        if (this.paused || this.thinkingLocks.get(id)) return;
+        const agent = this.coreAgents.get(id);
+        if (!agent) return;
+        const hasWork = (this.taskQueues.get(id)?.length || 0) > 0 || agent.inbox.length > 0;
+        if (!hasWork) return;
+        if (Date.now() - (this.lastThink.get(id) || 0) < this.cfg.limits.minThinkGapMs) return;
+
+        const L = this.cfg.limits;
+        if (this.usage.costUsd >= L.sessionBudgetUsd) {
+            this.paused = true;
+            this.broadcast('chat', { sender: 'System', text: `⏸️ Session budget $${L.sessionBudgetUsd} reached. Office paused (Resume in Task Board).` });
+            this.broadcastUsage();
+            return;
         }
-        return 'alice'; // fallback
+        if ((this.steps.get(id) || 0) >= L.maxStepsPerAgent) {
+            if (!this.capNotified.has(id)) {
+                this.capNotified.add(id);
+                this.broadcast('chat', { sender: 'System', text: `⏸️ ${agent.config.name} hit the ${L.maxStepsPerAgent}-step cap.` });
+                if ([...this.coreAgents.keys()].every(a => (this.steps.get(a) || 0) >= L.maxStepsPerAgent)) this.paused = true;
+                this.broadcastUsage();
+            }
+            return;
+        }
+
+        this.thinkingLocks.set(id, true);
+        this.lastThink.set(id, Date.now());
+        this.runStep(id)
+            .catch(err => console.error(`[Agent ${id}] step error:`, err))
+            .finally(() => { this.lastThink.set(id, Date.now()); this.thinkingLocks.set(id, false); });
+    }
+
+    private recordUsage(who: string, purpose: string, tier: Tier, meta: { model: string; costUsd: number; inTok: number; outTok: number }) {
+        this.usage.calls++;
+        this.usage.costUsd += meta.costUsd;
+        const m = this.usage.byModel[meta.model] || (this.usage.byModel[meta.model] = { calls: 0, inTok: 0, outTok: 0 });
+        m.calls++; m.inTok += meta.inTok; m.outTok += meta.outTok;
+        console.log(`[LLM] ${who} ${purpose} tier=${tier} model=${meta.model} in=${meta.inTok} out=${meta.outTok} cost=$${meta.costUsd.toFixed(4)} total=$${this.usage.costUsd.toFixed(4)}`);
+    }
+
+    private broadcastUsage() {
+        this.broadcast('usage-update', this.usagePayload());
+    }
+
+    private usagePayload() {
+        return {
+            calls: this.usage.calls,
+            costUsd: Number(this.usage.costUsd.toFixed(4)),
+            sessionBudgetUsd: this.cfg.limits.sessionBudgetUsd,
+            byModel: this.usage.byModel,
+            steps: Object.fromEntries(this.steps),
+            maxStepsPerAgent: this.cfg.limits.maxStepsPerAgent,
+            paused: this.paused,
+        };
+    }
+
+    private remember(agentId: string, content: string, type: MemoryEntry['type'], importance: number) {
+        return this.memoryStore.saveMemory(agentId, { content: content.slice(0, 500), type, timestamp: this.state.officeTime, importance }, this.sessionId);
+    }
+
+    private async runStep(id: string) {
+        const agent = this.coreAgents.get(id)!;
+        const spec = this.agentSpecs.get(id)!;
+        const st = this.state.agents.get(id);
+        const L = this.cfg.limits;
+
+        const taskId = this.taskQueues.get(id)?.[0];
+        const task = taskId ? await this.memoryStore.getTask(taskId) : undefined;
+        const tier: Tier = task && isTier(task.tier) ? task.tier : spec.tier;
+        const model = this.cfg.models[tier];
+        const step = task ? await this.memoryStore.incrementTaskSteps(task.id, model) : 0;
+
+        const inbox = agent.getUnreadMessages();
+        agent.clearInbox();
+        for (const m of inbox) await this.remember(id, `${m.from} said: ${m.content}`, 'conversation', 0.6);
+
+        const recent = await this.memoryStore.loadRecentMemories(id, L.keepRecentMemories);
+        const teammates = [...this.agentSpecs.values()].filter(s => s.id !== id).map(s => ({ name: s.name, role: s.role, distance: 0 }));
+        if (st) { st.model = model; st.thought = `thinking on ${tier}...`; }
+
+        const decision = await agent.think({
+            time: this.state.officeTime,
+            location: st ? `${st.x},${st.y}` : '',
+            nearbyAgents: teammates,
+            currentTask: task ? {
+                id: task.id, title: task.title, step, maxSteps: L.maxStepsPerTask,
+                createdBy: task.created_by ? this.agentSpecs.get(task.created_by)?.name || task.created_by : 'User',
+            } : null,
+            recentMessages: inbox,
+            memories: recent.map(m => `[${m.type}] ${m.content.slice(0, 200)}`),
+            summary: this.summaries.get(id),
+        }, model);
+
+        const n = (this.steps.get(id) || 0) + 1;
+        this.steps.set(id, n);
+        if (st) st.steps = n;
+        if (decision.meta) this.recordUsage(spec.name, task ? `task#${task.id}` : 'reply', tier, decision.meta);
+
+        if (decision.error) {
+            console.error(`[Agent ${spec.name}] ${decision.error}`);
+            this.broadcast('chat', { sender: 'System', text: `⚠️ ${spec.name}: ${decision.error.slice(0, 160)}` });
+        } else {
+            if (st) {
+                st.thought = decision.thought;
+                st.action = decision.action === 'complete' ? 'work' : decision.action === 'delegate' ? 'talk' : decision.action;
+            }
+            await this.applyDecision(id, decision, task);
+        }
+
+        // Hard stop for a task that ran out of steps.
+        if (task && this.taskQueues.get(id)?.includes(task.id) && step >= L.maxStepsPerTask) {
+            await this.finishTask(id, task.id, task.title, task.created_by, 'blocked', `Stopped: step limit (${L.maxStepsPerTask}) reached.`, model);
+        }
+
+        await this.maybeSummarise(id);
+        this.broadcastUsage();
+    }
+
+    private async applyDecision(id: string, d: Decision, task?: TaskRow) {
+        const spec = this.agentSpecs.get(id)!;
+        if (d.action === 'talk' && d.message) {
+            const targetId = this.findAgentIdByName(d.target);
+            const to = targetId ? this.agentSpecs.get(targetId)!.name : (d.target || 'everyone');
+            this.broadcast('chat', { sender: spec.name, text: `💬 (to ${to}): ${d.message}` });
+            await this.remember(id, `Said to ${to}: ${d.message}`, 'conversation', 0.6);
+            if (targetId && targetId !== id) {
+                this.coreAgents.get(targetId)!.receiveMessage({ from: spec.name, to, content: d.message, timestamp: this.state.officeTime });
+                this.updateRelationship(id, targetId, 0.05);
+            }
+        } else if (d.action === 'delegate' && d.task) {
+            const assignee = this.findAgentIdByName(d.task.assignee);
+            if (!assignee || assignee === id) {
+                this.broadcast('chat', { sender: 'System', text: `⚠️ ${spec.name} tried to delegate to unknown/self "${d.task.assignee}".` });
+                return;
+            }
+            const tier = classifyTaskTier(this.cfg, d.task.title);
+            const newId = await this.createAndAssignTask(d.task.title, assignee, tier, id);
+            await this.remember(id, `Delegated #${newId} "${d.task.title}" to ${this.agentSpecs.get(assignee)!.name}`, 'task_result', 0.8);
+        } else if (d.action === 'complete') {
+            const result = String(d.message || d.thought || '').slice(0, this.cfg.limits.maxResultChars);
+            if (task) {
+                await this.finishTask(id, task.id, task.title, task.created_by, 'completed', result, d.meta?.model || task.model || '');
+            } else if (result) {
+                this.broadcast('chat', { sender: spec.name, text: `💬 ${result}` });
+            }
+        }
+    }
+
+    private async finishTask(agentId: string, taskId: number, title: string, createdBy: string | null, status: 'completed' | 'blocked', result: string, model: string) {
+        const spec = this.agentSpecs.get(agentId)!;
+        await this.memoryStore.finishTask(taskId, status, result);
+        this.dequeueTask(agentId, taskId);
+        const row = await this.memoryStore.getTask(taskId);
+        this.broadcast('task-update', { id: taskId, agentId, agentName: spec.name, task: title, status, tier: row?.tier, model: row?.model || model, result, createdBy });
+        this.broadcast('chat', { sender: spec.name, text: `${status === 'completed' ? '✅' : '⛔'} #${taskId} "${title}" ${status}` });
+        await this.remember(agentId, `Task #${taskId} "${title}" ${status}: ${result.slice(0, 200)}`, 'task_result', 0.9);
+        if (createdBy && this.coreAgents.has(createdBy)) {
+            this.coreAgents.get(createdBy)!.receiveMessage({
+                from: spec.name, to: this.agentSpecs.get(createdBy)!.name,
+                content: `Task #${taskId} "${title}" ${status}: ${result.slice(0, 600)}`,
+                timestamp: this.state.officeTime,
+            });
+        }
+    }
+
+    /** Fold older raw memories into a short rolling summary (cheap tier) so prompts stay small. */
+    private async maybeSummarise(id: string) {
+        const L = this.cfg.limits;
+        const { summary, lastMemoryId } = await this.memoryStore.getSummary(id);
+        const rows = await this.memoryStore.getUnsummarised(id, lastMemoryId);
+        if (rows.length < L.summariseAfterMemories) return;
+        const fold = rows.slice(0, rows.length - L.keepRecentMemories);
+        const tier = this.cfg.routing.summaryTier;
+        try {
+            const res = await this.adapter.complete({
+                model: this.cfg.models[tier],
+                messages: [
+                    { role: 'system', content: 'Compress an office agent\'s memory into plain text, max 80 words. Keep facts, decisions, open commitments and names. No preamble.' },
+                    { role: 'user', content: `Previous summary: ${summary || 'none'}\nNew events:\n${fold.map(r => `- [${r.type}] ${r.content.slice(0, 300)}`).join('\n')}` },
+                ],
+            });
+            const text = res.content.trim().slice(0, 800);
+            await this.memoryStore.saveSummary(id, text, fold[fold.length - 1].id);
+            this.summaries.set(id, text);
+            this.recordUsage(this.agentSpecs.get(id)?.name || id, 'summary', tier, { model: res.model || this.cfg.models[tier], costUsd: res.costUsd || 0, inTok: res.usage.prompt, outTok: res.usage.completion });
+        } catch (e: any) {
+            console.error(`[Memory] summary failed for ${id}: ${e.message}`);
+        }
     }
 
     async update(delta: number) {
@@ -213,223 +448,8 @@ export class OfficeRoom extends Room<OfficeState> {
 
         this.state.officeTime = new Date().toISOString();
 
-        // ─── AGENT THINK CYCLE ───
-        this.coreAgents.forEach((coreAgent, id) => {
-            if (!this.thinkingLocks.get(id)) {
-                this.thinkingLocks.set(id, true);
-
-                const agentState = this.state.agents.get(id);
-                if (!agentState) return;
-
-                // Build nearby agents list
-                const nearbyAgents: { name: string; role: string; distance: number }[] = [];
-                this.coreAgents.forEach((other, otherId) => {
-                    if (otherId === id) return;
-                    const otherState = this.state.agents.get(otherId);
-                    if (otherState) {
-                        const dist = Math.abs(agentState.x - otherState.x) + Math.abs(agentState.y - otherState.y);
-                        nearbyAgents.push({ name: other.config.name, role: other.config.role, distance: dist });
-                    }
-                });
-
-                coreAgent.think({
-                    time: this.state.officeTime,
-                    location: `${agentState.x},${agentState.y}`,
-                    nearbyAgents,
-                    currentTask: coreAgent.currentTask || null,
-                    recentMessages: coreAgent.getUnreadMessages(),
-                    memories: coreAgent.getRecentMemories(5)
-                }).then(async (decision) => {
-                    agentState.action = decision.action;
-
-                    if (decision.thought) {
-                        agentState.thought = decision.thought;
-                    }
-
-                    // ─── HANDLE TALK ACTION (Agent-to-Agent) ───
-                    if (decision.action === 'talk' && decision.message) {
-                        const targetName = decision.target || '';
-                        let targetId = '';
-                        this.coreAgents.forEach((a, aId) => {
-                            if (a.config.name.toLowerCase() === targetName.toLowerCase()) targetId = aId;
-                        });
-
-                        const targetAgent = this.coreAgents.get(targetId);
-                        if (targetAgent) {
-                            const msg: ConversationMessage = {
-                                from: coreAgent.config.name,
-                                to: targetAgent.config.name,
-                                content: decision.message,
-                                timestamp: this.state.officeTime
-                            };
-                            targetAgent.receiveMessage(msg);
-
-                            // Broadcast to UI chat
-                            this.broadcast('chat', {
-                                sender: coreAgent.config.name,
-                                text: `💬 (to ${targetAgent.config.name}): ${decision.message}`
-                            });
-                            this.emitHighlight(
-                                'conversation',
-                                `${coreAgent.config.name} pinged ${targetAgent.config.name}`,
-                                decision.message.slice(0, 120),
-                                id
-                            );
-                            this.updateRelationship(id, targetId, 0.08);
-
-                            // Save conversation memory
-                            await this.memoryStore.saveMemory(id, {
-                                content: `Said to ${targetAgent.config.name}: "${decision.message}"`,
-                                type: 'conversation',
-                                timestamp: this.state.officeTime,
-                                importance: 0.7
-                            }, this.sessionId);
-                        }
-
-                        coreAgent.clearInbox(); // Clear after processing
-                    }
-
-                    // ─── HANDLE TOOL EXECUTION ───
-                    if (decision.action === 'use_tool' && decision.toolCall) {
-                        // Special case: agent-created tasks
-                        if (decision.toolCall.name === 'create_task') {
-                            const { title, assignee } = decision.toolCall.params;
-                            const targetId = assignee?.toLowerCase() || this.autoAssignAgent();
-                            const targetAgent = this.coreAgents.get(targetId);
-                            const targetState = this.state.agents.get(targetId);
-
-                            if (targetAgent && targetState) {
-                                targetAgent.currentTask = title;
-                                targetState.currentTask = title;
-                                await this.memoryStore.createTask(title, targetId);
-
-                                this.broadcast('chat', {
-                                    sender: coreAgent.config.name,
-                                    text: `📋 Created task "${title}" for ${targetAgent.config.name}`
-                                });
-                                this.broadcast('task-update', {
-                                    agentId: targetId,
-                                    agentName: targetAgent.config.name,
-                                    task: title,
-                                    status: 'in_progress'
-                                });
-                                this.emitHighlight(
-                                    'task',
-                                    `${coreAgent.config.name} assigned work`,
-                                    `"${title}" is now owned by ${targetAgent.config.name}.`,
-                                    targetId
-                                );
-                            }
-                        } else if (decision.toolCall.name === 'hire_agent') {
-                            // ─── DYNAMIC AGENT HIRING ───
-                            const hireParams = decision.toolCall.params;
-                            const hireName = hireParams.name || ['Charlie', 'Diana', 'Eve', 'Frank', 'Grace'][this.hireCount % 5];
-                            const hireRole = hireParams.role || 'Intern';
-                            const hireId = `hire_${this.hireCount}`;
-
-                            if (this.hireCount < 5 && !this.coreAgents.has(hireId)) {
-                                // Spawn at office door (top-center), then walk to their desk
-                                const spawnX = 20;
-                                const spawnY = 2;
-
-                                this.state.createAgent(hireId, hireName);
-                                const hireState = this.state.agents.get(hireId);
-                                if (hireState) { hireState.x = spawnX; hireState.y = spawnY; }
-
-                                const hireAgent = new Agent({
-                                    id: hireId, name: hireName, role: hireRole, avatar: 'sprite.png',
-                                    inference: {
-                                        provider: 'ollama',
-                                        model: 'llama3.2:latest',
-                                        systemPrompt: `You are ${hireName}, a ${hireRole} who just joined the team at a virtual office. You were hired by ${coreAgent.config.name}. Be enthusiastic, helpful, and eager to learn. Introduce yourself to your colleagues. Keep thoughts SHORT.`,
-                                    },
-                                    personality: {
-                                        traits: { openness: 0.9, conscientiousness: 0.7, extraversion: 0.8, agreeableness: 0.9, neuroticism: 0.2 },
-                                        communicationStyle: hireRole.includes('Design') ? 'creative' : 'casual',
-                                        workHours: { start: '09:00', end: '17:00' },
-                                        breakFrequency: 90
-                                    },
-                                    capabilities: [
-                                        { name: 'code_execute', description: 'Execute JavaScript code' },
-                                        { name: 'web_search', description: 'Search the web' },
-                                        { name: 'write_note', description: 'Write a note' },
-                                        { name: 'create_task', description: 'Create a task for the team' }
-                                    ],
-                                    memory: { shortTermLimit: 50 }
-                                });
-
-                                hireAgent.setInferenceAdapter(this.ollamaAdapter);
-                                await hireAgent.initialize();
-                                this.coreAgents.set(hireId, hireAgent);
-                                this.thinkingLocks.set(hireId, false);
-
-                                this.hireCount++;
-                                this.rebuildRelationshipGraph();
-
-                                this.broadcast('chat', {
-                                    sender: '🏢 Office',
-                                    text: `🎉 ${coreAgent.config.name} hired ${hireName} as ${hireRole}! Welcome to the team!`
-                                });
-                                this.emitHighlight(
-                                    'hiring',
-                                    `${hireName} joined the team`,
-                                    `${coreAgent.config.name} hired ${hireName} (${hireRole}).`,
-                                    hireId
-                                );
-
-                                // Give the hiring agent a memory of the hire
-                                coreAgent.addMemory({
-                                    content: `I hired ${hireName} as a ${hireRole}. They just joined the team.`,
-                                    type: 'achievement',
-                                    timestamp: this.state.officeTime,
-                                    importance: 0.9
-                                });
-                            } else if (this.hireCount >= 5) {
-                                this.broadcast('chat', {
-                                    sender: '🏢 Office',
-                                    text: `⚠️ ${coreAgent.config.name} tried to hire but the office is full! (Max 7 agents)`
-                                });
-                            }
-                        } else {
-                            const result = await this.toolExecutor.execute(
-                                decision.toolCall.name,
-                                decision.toolCall.params
-                            );
-
-                            this.broadcast('chat', {
-                                sender: coreAgent.config.name,
-                                text: `🔧 Used tool [${decision.toolCall.name}]: ${result.success ? result.output.slice(0, 100) : result.error}`
-                            });
-                            this.emitHighlight(
-                                'tool',
-                                `${coreAgent.config.name} used ${decision.toolCall.name}`,
-                                (result.success ? result.output : result.error || 'Tool failed').slice(0, 120),
-                                id
-                            );
-
-                            coreAgent.addMemory({
-                                content: `Tool ${decision.toolCall.name} result: ${result.output.slice(0, 200)}`,
-                                type: 'task_result',
-                                timestamp: this.state.officeTime,
-                                importance: 0.8
-                            });
-                        }
-                    }
-
-                    // ─── PERSIST MEMORIES PERIODICALLY ───
-                    if (Math.random() < 0.3) {
-                        const recentMemories = coreAgent.memories.slice(-3);
-                        await this.memoryStore.saveMemories(id, recentMemories, this.sessionId);
-                    }
-
-                    setTimeout(() => this.thinkingLocks.set(id, false), 15000);
-
-                }).catch(err => {
-                    console.error(`Agent ${id} think error:`, err);
-                    setTimeout(() => this.thinkingLocks.set(id, false), 15000);
-                });
-            }
-        });
+        // ─── AGENT THINK CYCLE (event-driven, capped) ───
+        this.coreAgents.forEach((_, id) => this.maybeThink(id));
 
         // ─── FURNITURE INTERACTION PATHFINDING ───
         // Office grid boundaries (agents must stay inside)
@@ -747,6 +767,8 @@ export class OfficeRoom extends Room<OfficeState> {
         this.memoryStore.getTasks().then(tasks => {
             client.send('tasks-sync', tasks);
         });
+        client.send('agents-sync', [...this.agentSpecs.values()].map(s => ({ id: s.id, name: s.name, role: s.role, tier: s.tier })));
+        client.send('usage-update', this.usagePayload());
         client.send('relationship-update', this.buildRelationshipPayload());
         client.send('layout-sync', { name: 'default', layout: this.currentLayout });
     }
@@ -756,12 +778,9 @@ export class OfficeRoom extends Room<OfficeState> {
     }
 
     async onDispose() {
-        console.log("room", this.roomId, "disposing... saving memories");
+        console.log("room", this.roomId, "disposing");
         OfficeRoom.activeRoom = null;
-        // Persist all agent memories on shutdown
-        for (const [id, agent] of this.coreAgents) {
-            await this.memoryStore.saveMemories(id, agent.memories, this.sessionId);
-        }
+        // Memories are written to SQLite as they happen; nothing to flush.
         await this.memoryStore.close();
     }
 }
