@@ -1,6 +1,7 @@
 import React from 'react';
 import { ChatPanel } from './components/ChatPanel';
 import { TaskBoard } from './components/TaskBoard';
+import { AgentEditor } from './components/AgentEditor';
 import { SystemLog } from './components/SystemLog';
 import { AgentPulseBoard } from './components/AgentPulseBoard';
 
@@ -13,6 +14,7 @@ export function App() {
             </div>
             <ChatPanel />
             <TaskBoard />
+            <AgentEditor />
             <SystemLog />
             <AgentPulseBoard />
         </>
