@@ -10,7 +10,21 @@ export interface AgentSpec {
     role: string;
     tier: Tier;
     manager?: boolean;
+    /** Head of the office: top of the hierarchy, always runs on the highest tier. */
+    head?: boolean;
+    /** id of the agent this one reports to. */
+    reportsTo?: string;
     brief: string;
+    x: number;
+    y: number;
+}
+
+/** Most capable tier in the configured tier order. */
+export const HIGHEST_TIER: Tier = TIERS[TIERS.length - 1];
+
+export interface PlayerSpec {
+    id: string;
+    name: string;
     x: number;
     y: number;
 }
@@ -19,6 +33,7 @@ export interface ClaudeConfig {
     claudeBin: string;
     models: Record<Tier, string>;
     agents: AgentSpec[];
+    player?: PlayerSpec;
     routing: {
         defaultTaskTier: Tier;
         summaryTier: Tier;

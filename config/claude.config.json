@@ -1,5 +1,5 @@
 {
-  "$comment": "Single source of truth for Claude model tiers, agent roster, routing and budgets. Edit here only.",
+  "$comment": "Single source of truth for Claude model tiers, routing and budgets. agents[] seeds the roster on first run; after that agents are edited in the UI and stored in SQLite (agent_profiles). The head agent always uses the highest tier.",
   "claudeBin": "claude",
   "models": {
     "opus": "claude-opus-5-5",
@@ -7,29 +7,89 @@
     "haiku": "claude-haiku-5-5"
   },
   "agents": [
-    { "id": "bob", "name": "Bob", "role": "Product Manager", "tier": "opus", "manager": true, "x": 20, "y": 15,
-      "brief": "You plan work and delegate it. Break requests into small tasks for teammates and review results." },
-    { "id": "alice", "name": "Alice", "role": "Engineer", "tier": "haiku", "x": 10, "y": 10,
-      "brief": "You write concise technical answers, specs and code snippets for assigned tasks." }
+    {
+      "id": "lee",
+      "name": "Mr Lee",
+      "role": "Office Manager",
+      "tier": "opus",
+      "head": true,
+      "manager": true,
+      "x": 25,
+      "y": 8,
+      "brief": "You run the whole office. Turn requests into clear tasks, assign them to the best-suited teammate, and review results before signing off."
+    },
+    {
+      "id": "bob",
+      "name": "Bob",
+      "role": "Product Manager",
+      "tier": "opus",
+      "manager": true,
+      "x": 20,
+      "y": 15,
+      "brief": "You plan work and delegate it. Break requests into small tasks for teammates and review results.",
+      "reportsTo": "lee"
+    },
+    {
+      "id": "alice",
+      "name": "Alice",
+      "role": "Engineer",
+      "tier": "haiku",
+      "x": 10,
+      "y": 10,
+      "brief": "You write concise technical answers, specs and code snippets for assigned tasks.",
+      "reportsTo": "bob"
+    }
   ],
   "routing": {
     "defaultTaskTier": "sonnet",
     "summaryTier": "haiku",
     "taskKeywords": {
-      "opus": ["plan", "strategy", "architecture", "architect", "roadmap", "design system", "trade-off", "tradeoff", "prioritise", "prioritize", "evaluate", "debug"],
-      "haiku": ["rename", "format", "list", "summarise", "summarize", "typo", "translate", "convert", "extract", "copy", "checklist", "outline"]
+      "opus": [
+        "plan",
+        "strategy",
+        "architecture",
+        "architect",
+        "roadmap",
+        "design system",
+        "trade-off",
+        "tradeoff",
+        "prioritise",
+        "prioritize",
+        "evaluate",
+        "debug"
+      ],
+      "haiku": [
+        "rename",
+        "format",
+        "list",
+        "summarise",
+        "summarize",
+        "typo",
+        "translate",
+        "convert",
+        "extract",
+        "copy",
+        "checklist",
+        "outline"
+      ]
     }
   },
   "limits": {
     "maxStepsPerAgent": 25,
     "maxStepsPerTask": 4,
     "maxBudgetUsdPerCall": 0.5,
-    "sessionBudgetUsd": 3.0,
+    "sessionBudgetUsd": 3,
     "minThinkGapMs": 4000,
     "concurrency": 2,
     "callTimeoutMs": 120000,
     "summariseAfterMemories": 12,
     "keepRecentMemories": 3,
     "maxResultChars": 1200
+  },
+  "player": {
+    "id": "jon",
+    "name": "Jon",
+    "x": 18,
+    "y": 20
   }
 }

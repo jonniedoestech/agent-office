@@ -16,6 +16,19 @@ export interface TaskRow {
     completed_at: string | null;
 }
 
+export interface AgentProfile {
+    id: string;
+    name: string;
+    role: string;
+    brief: string;
+    tier: string;
+    manager?: boolean;
+    head?: boolean;
+    reportsTo?: string;
+    x: number;
+    y: number;
+}
+
 /**
  * Persistent agent memory + tasks in SQLite.
  * Memory is kept small for prompts: a rolling per-agent summary (agent_summaries) plus the latest few raw entries.
@@ -58,6 +71,21 @@ export class MemoryStore {
                 agent_id TEXT PRIMARY KEY,
                 summary TEXT NOT NULL,
                 last_memory_id INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                brief TEXT NOT NULL DEFAULT '',
+                tier TEXT NOT NULL,
+                manager INTEGER NOT NULL DEFAULT 0,
+                head INTEGER NOT NULL DEFAULT 0,
+                reports_to TEXT,
+                x INTEGER NOT NULL,
+                y INTEGER NOT NULL,
+                created_at TEXT DEFAULT (datetime('now')),
                 updated_at TEXT DEFAULT (datetime('now'))
             );
 
@@ -158,6 +186,38 @@ export class MemoryStore {
         await this.db.run(
             "UPDATE tasks SET status = ?, result = ?, completed_at = datetime('now') WHERE id = ?",
             [status, result, id]
+        );
+    }
+
+    // --- Agent profiles (roster editable from the UI) ---
+
+    /** Insert config agents that are not in the DB yet; never overwrites UI edits. */
+    async seedAgents(specs: AgentProfile[]): Promise<void> {
+        if (!this.db) return;
+        for (const s of specs) {
+            await this.db.run(
+                'INSERT OR IGNORE INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y]
+            );
+        }
+    }
+
+    async listAgents(): Promise<AgentProfile[]> {
+        if (!this.db) return [];
+        const rows = await this.db.all('SELECT * FROM agent_profiles ORDER BY head DESC, manager DESC, created_at ASC');
+        return rows.map((r: any) => ({
+            id: r.id, name: r.name, role: r.role, brief: r.brief, tier: r.tier,
+            manager: !!r.manager, head: !!r.head, reportsTo: r.reports_to || undefined, x: r.x, y: r.y,
+        }));
+    }
+
+    async upsertAgent(s: AgentProfile): Promise<void> {
+        if (!this.db) return;
+        await this.db.run(
+            `INSERT INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, role = excluded.role, brief = excluded.brief, tier = excluded.tier,
+               manager = excluded.manager, head = excluded.head, reports_to = excluded.reports_to, updated_at = datetime('now')`,
+            [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y]
         );
     }
 

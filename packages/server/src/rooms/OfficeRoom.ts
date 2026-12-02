@@ -2,8 +2,8 @@ import { Room, Client } from 'colyseus';
 import { OfficeState } from '../schema/OfficeState';
 import { Agent, Office, OfficeConfig, Decision, MemoryEntry } from '@agent-office/core';
 import { ClaudeCliAdapter } from '@agent-office/adapters';
-import { loadConfig, classifyTaskTier, isTier, AgentSpec, Tier } from '../config';
-import { TaskRow } from '../memory/MemoryStore';
+import { loadConfig, classifyTaskTier, isTier, AgentSpec, Tier, HIGHEST_TIER } from '../config';
+import { TaskRow, AgentProfile } from '../memory/MemoryStore';
 import { ToolExecutor } from '../tools/ToolExecutor';
 import { MemoryStore } from '../memory/MemoryStore';
 
@@ -48,6 +48,8 @@ export class OfficeRoom extends Room<OfficeState> {
     private capNotified: Set<string> = new Set();
     private usage = { calls: 0, costUsd: 0, byModel: {} as Record<string, { calls: number; inTok: number; outTok: number }> };
     private paused = false;
+    private playerId = '';
+    private lastPlayerMove = 0;
     private toolExecutor = new ToolExecutor();
     private memoryStore = new MemoryStore();
     private sessionId = `session_${Date.now()}`;
@@ -100,34 +102,12 @@ export class OfficeRoom extends Room<OfficeState> {
         // Setup agents from config/claude.config.json (roster, tiers, briefs)
         console.log(`[Claude] Config: ${this.cfg.path}`);
         console.log(`[Claude] Tiers: ${Object.entries(this.cfg.models).map(([t, m]) => `${t}=${m}`).join(', ')}`);
-        for (const spec of this.cfg.agents) {
-            this.agentSpecs.set(spec.id, spec);
-            this.state.createAgent(spec.id, spec.name);
-            const st = this.state.agents.get(spec.id);
-            if (st) { st.x = spec.x; st.y = spec.y; st.model = this.cfg.models[spec.tier]; }
-
-            const coreAgent = new Agent({
-                id: spec.id, name: spec.name, role: spec.role, avatar: 'sprite.png',
-                inference: { provider: 'claude-cli', tier: spec.tier, model: this.cfg.models[spec.tier], systemPrompt: spec.brief },
-                personality: {
-                    traits: { openness: 0.8, conscientiousness: 0.9, extraversion: 0.6, agreeableness: 0.7, neuroticism: 0.1 },
-                    communicationStyle: spec.role === 'Engineer' ? 'technical' : 'casual',
-                    workHours: { start: '09:00', end: '17:00' },
-                    breakFrequency: 120
-                },
-                capabilities: [],
-                memory: { shortTermLimit: 20 }
-            });
-            coreAgent.setInferenceAdapter(this.adapter);
-            await coreAgent.initialize();
-            this.coreAgents.set(spec.id, coreAgent);
-            this.thinkingLocks.set(spec.id, false);
-            this.steps.set(spec.id, 0);
-            this.taskQueues.set(spec.id, []);
-            this.summaries.set(spec.id, (await this.memoryStore.getSummary(spec.id)).summary);
-            if (!this.furnitureTargets[`${spec.id}-desk`]) this.furnitureTargets[`${spec.id}-desk`] = { x: spec.x, y: spec.y, type: 'desk' };
-            console.log(`[Claude] Agent ${spec.name} (${spec.role}) default tier=${spec.tier}`);
-        }
+        // Roster: config agents seed SQLite (agent_profiles) once; after that the UI edits the DB.
+        await this.memoryStore.seedAgents(this.cfg.agents);
+        for (const profile of await this.memoryStore.listAgents()) this.agentSpecs.set(profile.id, this.toSpec(profile));
+        for (const spec of [...this.agentSpecs.values()]) await this.spawnAgent(spec);
+        this.refreshPrompts();
+        this.spawnPlayer();
 
         // Resume open tasks persisted from a previous run.
         for (const t of await this.memoryStore.getOpenTasks()) {
@@ -147,11 +127,17 @@ export class OfficeRoom extends Room<OfficeState> {
         this.onMessage('chat', (client, message) => {
             const text = String(message?.text || '').slice(0, 1000);
             this.broadcast('chat', { sender: 'User', text });
-            // "@Name message" talks to an agent directly.
-            const m = text.match(/^@(\w+)\s+([\s\S]+)/);
-            const targetId = m ? this.findAgentIdByName(m[1]) : undefined;
-            if (targetId) {
-                this.coreAgents.get(targetId)!.receiveMessage({ from: 'User', to: this.agentSpecs.get(targetId)!.name, content: m![2], timestamp: this.state.officeTime });
+            // "@Name message" talks to an agent directly (names may contain spaces, e.g. "@Mr Lee").
+            const lower = text.toLowerCase();
+            for (const spec of this.agentSpecs.values()) {
+                for (const handle of [spec.name, spec.id]) {
+                    const prefix = `@${handle.toLowerCase()} `;
+                    if (lower.startsWith(prefix)) {
+                        const body = text.slice(prefix.length).trim();
+                        if (body) this.coreAgents.get(spec.id)?.receiveMessage({ from: 'User', to: spec.name, content: body, timestamp: this.state.officeTime });
+                        return;
+                    }
+                }
             }
         });
 
@@ -179,8 +165,32 @@ export class OfficeRoom extends Room<OfficeState> {
         // UI panels subscribe after join; resend roster, tasks and usage on request.
         this.onMessage('sync-request', async (client) => {
             client.send('tasks-sync', await this.memoryStore.getTasks());
-            client.send('agents-sync', [...this.agentSpecs.values()].map(s => ({ id: s.id, name: s.name, role: s.role, tier: s.tier })));
+            client.send('agents-sync', this.rosterPayload());
             client.send('usage-update', this.usagePayload());
+        });
+
+        // Create or edit an agent from the UI: { id?, name, role, brief, tier, reportsTo? }
+        this.onMessage('agent-save', async (client, message) => {
+            try {
+                const saved = await this.saveAgent(message || {});
+                client.send('agent-saved', { ok: true, id: saved.id });
+            } catch (e: any) {
+                client.send('agent-saved', { ok: false, error: e?.message || String(e) });
+            }
+        });
+
+        // Player character (Jon): arrow-key movement only, never calls an LLM.
+        this.onMessage('player-move', (client, message) => {
+            const st = this.playerId ? this.state.agents.get(this.playerId) : undefined;
+            const dir = String(message?.dir || '');
+            const delta: Record<string, [number, number]> = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+            if (!st || !delta[dir]) return;
+            const now = Date.now();
+            if (now - this.lastPlayerMove < 70) return; // simple rate limit
+            this.lastPlayerMove = now;
+            st.x = Math.max(2, Math.min(36, st.x + delta[dir][0]));
+            st.y = Math.max(2, Math.min(36, st.y + delta[dir][1]));
+            st.direction = dir as any;
         });
 
         // Resume after the step/budget caps paused the office.
@@ -207,10 +217,143 @@ export class OfficeRoom extends Room<OfficeState> {
         this.setSimulationInterval((delta) => this.update(delta), 100);
     }
 
-    /** Auto-assign: opus-tier work goes to a manager; otherwise the least-busy non-manager. */
+    // ─── ROSTER (agents editable from the UI, persisted in agent_profiles) ───
+
+    private toSpec(p: AgentProfile): AgentSpec {
+        const tier: Tier = p.head ? HIGHEST_TIER : isTier(p.tier) ? p.tier : 'haiku';
+        return {
+            id: p.id, name: p.name, role: p.role, brief: p.brief, tier,
+            manager: !!p.manager || !!p.head, head: !!p.head, reportsTo: p.reportsTo, x: p.x, y: p.y,
+        };
+    }
+
+    /** Persona + place in the hierarchy. Rebuilt whenever the roster changes. */
+    private systemPromptFor(spec: AgentSpec): string {
+        const parts = [spec.brief];
+        if (spec.head) parts.push('You are the head of the whole office: you oversee everyone and can assign work to any teammate.');
+        const boss = spec.reportsTo ? this.agentSpecs.get(spec.reportsTo)?.name : undefined;
+        if (boss) parts.push(`You report to ${boss}.`);
+        const reports = [...this.agentSpecs.values()].filter(s => s.reportsTo === spec.id).map(s => s.name);
+        if (reports.length) parts.push(`Your direct reports: ${reports.join(', ')}.`);
+        return parts.join(' ');
+    }
+
+    private refreshPrompts() {
+        for (const [id, agent] of this.coreAgents) {
+            const spec = this.agentSpecs.get(id);
+            if (spec) agent.config.inference.systemPrompt = this.systemPromptFor(spec);
+        }
+    }
+
+    /** Create the agent in the running office, or apply edits to an existing one (no rebuild needed). */
+    private async spawnAgent(spec: AgentSpec) {
+        this.agentSpecs.set(spec.id, spec);
+        const model = this.cfg.models[spec.tier];
+        const existing = this.coreAgents.get(spec.id);
+        if (existing) {
+            existing.config.name = spec.name;
+            existing.config.role = spec.role;
+            existing.config.inference.tier = spec.tier;
+            existing.config.inference.model = model;
+            const st = this.state.agents.get(spec.id);
+            if (st) { st.name = spec.name; st.model = model; }
+            return;
+        }
+        this.state.createAgent(spec.id, spec.name);
+        const st = this.state.agents.get(spec.id);
+        if (st) { st.x = spec.x; st.y = spec.y; st.model = model; }
+
+        const coreAgent = new Agent({
+            id: spec.id, name: spec.name, role: spec.role, avatar: 'sprite.png',
+            inference: { provider: 'claude-cli', tier: spec.tier, model, systemPrompt: spec.brief },
+            personality: {
+                traits: { openness: 0.8, conscientiousness: 0.9, extraversion: 0.6, agreeableness: 0.7, neuroticism: 0.1 },
+                communicationStyle: spec.role === 'Engineer' ? 'technical' : 'casual',
+                workHours: { start: '09:00', end: '17:00' },
+                breakFrequency: 120
+            },
+            capabilities: [],
+            memory: { shortTermLimit: 20 }
+        });
+        coreAgent.setInferenceAdapter(this.adapter);
+        await coreAgent.initialize();
+        this.coreAgents.set(spec.id, coreAgent);
+        this.thinkingLocks.set(spec.id, false);
+        this.steps.set(spec.id, 0);
+        if (!this.taskQueues.has(spec.id)) this.taskQueues.set(spec.id, []);
+        this.summaries.set(spec.id, (await this.memoryStore.getSummary(spec.id)).summary);
+        this.furnitureTargets[`${spec.id}-desk`] = { x: spec.x, y: spec.y, type: 'desk' };
+        console.log(`[Claude] Agent ${spec.name} (${spec.role}) tier=${spec.tier}${spec.head ? ' [head]' : ''}${spec.reportsTo ? ` reportsTo=${spec.reportsTo}` : ''}`);
+    }
+
+    private freeDesk(): { x: number; y: number } {
+        const taken = [...this.agentSpecs.values()].map(s => ({ x: s.x, y: s.y }));
+        const candidates = [
+            [15, 18], [15, 23], [25, 18], [32, 18], [32, 8], [12, 28], [20, 28], [30, 24], [8, 12], [32, 28],
+        ];
+        for (const [x, y] of candidates) {
+            if (!taken.some(t => Math.abs(t.x - x) + Math.abs(t.y - y) < 3)) return { x, y };
+        }
+        return { x: 4 + (taken.length * 3) % 30, y: 30 };
+    }
+
+    private async saveAgent(msg: any): Promise<AgentSpec> {
+        const clean = (v: unknown, max: number) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+        const name = clean(msg.name, 40);
+        const role = clean(msg.role, 60);
+        const brief = String(msg.brief ?? '').trim().slice(0, 600);
+        if (!name) throw new Error('Name is required.');
+        if (!role) throw new Error('Role is required.');
+        const id = msg.id && this.agentSpecs.has(String(msg.id)) ? String(msg.id) : undefined;
+        const clash = [...this.agentSpecs.values()].find(s => s.id !== id && s.name.toLowerCase() === name.toLowerCase());
+        if (clash || name.toLowerCase() === (this.cfg.player?.name || 'jon').toLowerCase()) throw new Error(`Name "${name}" is already taken.`);
+        let reportsTo = msg.reportsTo && this.agentSpecs.has(String(msg.reportsTo)) ? String(msg.reportsTo) : undefined;
+        if (reportsTo === id) reportsTo = undefined;
+
+        const prev = id ? this.agentSpecs.get(id)! : undefined;
+        if (prev?.head) reportsTo = undefined; // the head reports to no one
+        const newId = id || this.uniqueId(name);
+        const pos = prev ? { x: prev.x, y: prev.y } : this.freeDesk();
+        const profile: AgentProfile = {
+            id: newId, name, role, brief: brief || `You are the office ${role}.`,
+            tier: isTier(msg.tier) ? msg.tier : prev?.tier || 'haiku',
+            manager: prev?.manager, head: prev?.head, reportsTo, x: pos.x, y: pos.y,
+        };
+        await this.memoryStore.upsertAgent(profile);
+        const spec = this.toSpec(profile);
+        await this.spawnAgent(spec);
+        this.refreshPrompts();
+        this.broadcast('agents-sync', this.rosterPayload());
+        this.broadcast('chat', { sender: 'System', text: prev ? `✏️ Updated ${name} (${role}, ${spec.tier})` : `👋 ${name} joined as ${role} (${spec.tier})` });
+        return spec;
+    }
+
+    private uniqueId(name: string): string {
+        const base = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'agent';
+        let id = base;
+        for (let i = 2; this.agentSpecs.has(id) || id === this.playerId; i++) id = `${base}-${i}`;
+        return id;
+    }
+
+    private rosterPayload() {
+        return [...this.agentSpecs.values()].map(s => ({
+            id: s.id, name: s.name, role: s.role, tier: s.tier, brief: s.brief,
+            reportsTo: s.reportsTo || null, head: !!s.head, manager: !!s.manager,
+        }));
+    }
+
+    private spawnPlayer() {
+        const p = this.cfg.player || { id: 'jon', name: 'Jon', x: 18, y: 20 };
+        this.playerId = p.id;
+        this.state.createAgent(p.id, p.name);
+        const st = this.state.agents.get(p.id);
+        if (st) { st.x = p.x; st.y = p.y; st.model = 'player'; st.action = 'idle'; }
+    }
+
+    /** Auto-assign: opus-tier work goes to the head (else a manager); otherwise the least-busy non-manager. */
     private autoAssignAgent(tier: Tier): string {
         const specs = [...this.agentSpecs.values()];
-        const manager = specs.find(s => s.manager) || specs[0];
+        const manager = specs.find(s => s.head) || specs.find(s => s.manager) || specs[0];
         if (tier === 'opus') return manager.id;
         const workers = specs.filter(s => !s.manager);
         if (workers.length === 0) return manager.id;
@@ -474,6 +617,7 @@ export class OfficeRoom extends Room<OfficeState> {
         if (this.demoTickCount >= 5) {
             this.demoTickCount = 0;
             this.state.agents.forEach((agent, key) => {
+                if (key === this.playerId) return; // Jon is moved only by the keyboard
                 // Default targets: agent's own desk chair
                 const deskKey = `${key}-desk`;
                 const target = this.furnitureTargets[deskKey] || { x: 5, y: 18 };
@@ -483,7 +627,7 @@ export class OfficeRoom extends Room<OfficeState> {
                     let closest: { x: number; y: number } | null = null;
                     let minDist = Infinity;
                     this.state.agents.forEach((other, otherKey) => {
-                        if (otherKey === key) return;
+                        if (otherKey === key || otherKey === this.playerId) return;
                         const dist = Math.abs(agent.x - other.x) + Math.abs(agent.y - other.y);
                         if (dist < minDist) { minDist = dist; closest = { x: other.x, y: other.y + 2 }; }
                     });
@@ -778,7 +922,7 @@ export class OfficeRoom extends Room<OfficeState> {
         this.memoryStore.getTasks().then(tasks => {
             client.send('tasks-sync', tasks);
         });
-        client.send('agents-sync', [...this.agentSpecs.values()].map(s => ({ id: s.id, name: s.name, role: s.role, tier: s.tier })));
+        client.send('agents-sync', this.rosterPayload());
         client.send('usage-update', this.usagePayload());
         client.send('relationship-update', this.buildRelationshipPayload());
         client.send('layout-sync', { name: 'default', layout: this.currentLayout });
