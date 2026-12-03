@@ -1,0 +1,126 @@
+{
+  "id": "web",
+  "name": "Web Page Development",
+  "goal": "Find small businesses in Singapore that would genuinely benefit from a better website, build a modern personalised concept preview, and prepare honest outreach for Jon to send himself.",
+  "map": {
+    "tint": "#0d9488",
+    "roomNames": {
+      "office": "🌐 Web Studio",
+      "meeting": "📋 Review Room",
+      "lab": "🎨 Design Lab",
+      "pantry": "☕ Pantry",
+      "bunks": "🛏️ Bunk Room",
+      "manager-room": "🛏️ Mr Lee's Room (private)",
+      "corridor": "🚪 Corridor"
+    }
+  },
+  "stages": [
+    { "id": "found", "label": "Found" },
+    { "id": "skipped", "label": "Skipped (reason)" },
+    { "id": "qualified", "label": "Worth it" },
+    { "id": "audited", "label": "Audited" },
+    { "id": "building", "label": "Building" },
+    { "id": "reviewing", "label": "Reviewing" },
+    { "id": "approved", "label": "Approved by Mr Lee" },
+    { "id": "drafted", "label": "Outreach drafted" },
+    { "id": "awaiting_review", "label": "Awaiting your review" },
+    { "id": "sent", "label": "Sent by you" },
+    { "id": "needs_changes", "label": "Needs changes" }
+  ],
+  "tiers": {
+    "scout": "haiku",
+    "qualify": "haiku",
+    "auditSummary": "haiku",
+    "designBrief": "sonnet",
+    "build": "sonnet",
+    "personalise": "sonnet",
+    "fix": "sonnet",
+    "qa": "haiku",
+    "leeReview": "sonnet",
+    "outreach": "sonnet"
+  },
+  "roster": [
+    { "id": "sam", "name": "Sam", "role": "Lead Scout", "tier": "haiku", "webSearch": true, "fileAccess": "none", "docTypes": ["md"], "reportsTo": "lee", "x": 4, "y": 16,
+      "whenToUse": "Finding small businesses in Singapore with public sources and contact details.",
+      "brief": "You find small, independent businesses in Singapore using web search and fetch (Google Maps listings, directories, the businesses' own pages and social pages). You record only facts you saw, each with its source URL, and only publicly listed business contact details." },
+    { "id": "quinn", "name": "Quinn", "role": "Qualifier & Site Auditor", "tier": "haiku", "webSearch": true, "fileAccess": "none", "docTypes": ["md"], "reportsTo": "lee", "x": 8, "y": 16,
+      "whenToUse": "Deciding whether a better website would really help a business, and explaining website audit results.",
+      "brief": "You decide, with evidence, whether a modern website would genuinely help a small business, using the level's rubric. You are honest: if a website would not help, you say so. You also turn technical website audit results into plain, fair observations." },
+    { "id": "dara", "name": "Dara", "role": "Design Researcher", "tier": "sonnet", "webSearch": true, "fileAccess": "none", "docTypes": ["md"], "reportsTo": "lee", "x": 12, "y": 16,
+      "whenToUse": "Research and write the design standard (what makes a good modern small-business website).",
+      "brief": "You research current, well-established guidance on what makes a good small-business website (clarity, structure, mobile-first, speed, accessibility, trust signals, calls to action, tasteful animation) and write a concise, practical design brief." },
+    { "id": "bea", "name": "Bea", "role": "Web Designer & Builder", "tier": "sonnet", "webSearch": false, "fileAccess": "none", "docTypes": ["html"], "reportsTo": "lee", "x": 18, "y": 16,
+      "whenToUse": "Building modern, animated, responsive static concept-preview websites.",
+      "brief": "You design and build distinctive, modern single-page websites in plain HTML, CSS and JavaScript: mobile-first, fast, accessible, with smooth tasteful animation that respects reduced-motion. No frameworks, no external resources." },
+    { "id": "pia", "name": "Pia", "role": "Content Personaliser & Image Editor", "tier": "sonnet", "webSearch": false, "fileAccess": "none", "docTypes": ["html"], "reportsTo": "lee", "x": 22, "y": 16,
+      "whenToUse": "Tailoring a preview's copy, details and images to one specific business, from recorded facts only.",
+      "brief": "You tailor a website preview to one specific business: its name, services, hours, contact details and tone, using only the recorded facts. Anything unknown becomes a clearly visible placeholder. You choose how the business's own images are cropped and used." },
+    { "id": "rex", "name": "Rex", "role": "QA Reviewer", "tier": "haiku", "webSearch": false, "fileAccess": "none", "docTypes": ["md"], "reportsTo": "lee", "x": 4, "y": 20,
+      "whenToUse": "Checking a preview against the QA checklist and the design brief before Mr Lee sees it.",
+      "brief": "You review website previews strictly against the QA checklist, the automated test report and the recorded facts. You list concrete problems with exact fixes. You never approve invented details." },
+    { "id": "olivia", "name": "Olivia", "role": "Outreach Writer", "tier": "sonnet", "webSearch": false, "fileAccess": "none", "docTypes": ["md"], "reportsTo": "lee", "x": 8, "y": 20,
+      "whenToUse": "Drafting honest outreach emails or call scripts for Jon to send or make himself.",
+      "brief": "You write short, honest, friendly outreach from Jon to a small-business owner about a website concept he prepared. Clear about who he is and what he offers, no fake urgency, no exaggeration, always an easy way to opt out." }
+  ],
+  "roles": [
+    { "role": "Lead Scout", "tier": "haiku", "webSearch": true, "fileAccess": "none", "docTypes": ["md"], "whenToUse": "Finding businesses with sources", "brief": "Find small independent Singapore businesses with sourced facts and public contacts." },
+    { "role": "Qualifier & Site Auditor", "tier": "haiku", "webSearch": true, "fileAccess": "none", "docTypes": ["md"], "whenToUse": "Worth-it decision and audit explanations", "brief": "Score the worth-it rubric honestly with evidence; explain audits." },
+    { "role": "Design Researcher", "tier": "sonnet", "webSearch": true, "fileAccess": "none", "docTypes": ["md"], "whenToUse": "Design standard research", "brief": "Research and write the design brief." },
+    { "role": "Web Designer & Builder", "tier": "sonnet", "webSearch": false, "fileAccess": "none", "docTypes": ["html"], "whenToUse": "Static animated responsive sites", "brief": "Build modern static sites without external resources." },
+    { "role": "Content Personaliser & Image Editor", "tier": "sonnet", "webSearch": false, "fileAccess": "none", "docTypes": ["html"], "whenToUse": "Tailor copy and images to facts", "brief": "Personalise from recorded facts only; placeholders for unknowns." },
+    { "role": "QA Reviewer", "tier": "haiku", "webSearch": false, "fileAccess": "none", "docTypes": ["md"], "whenToUse": "Checklist review", "brief": "Review against checklist, report and facts." },
+    { "role": "Outreach Writer", "tier": "sonnet", "webSearch": false, "fileAccess": "none", "docTypes": ["md"], "whenToUse": "Honest outreach drafts and call scripts", "brief": "Honest, short, opt-out included, from Jon." }
+  ],
+  "workflow": {
+    "type": "web-leads",
+    "area": "Singapore",
+    "leadsPerSearch": 3,
+    "maxFixRounds": 1,
+    "worthRubric": {
+      "threshold": 0.55,
+      "hardSkips": [
+        { "id": "chain_or_franchise", "label": "Part of a chain, franchise or large company" },
+        { "id": "closed", "label": "Permanently closed or no sign of activity" },
+        { "id": "not_customer_facing", "label": "Not a customer-facing small business" }
+      ],
+      "criteria": [
+        { "id": "online_discovery", "label": "Customers find and choose it online", "weight": 3, "guidance": "1 = customers typically search online before choosing (food, beauty, clinics, tuition, trades, studios, niche retail); 0 = walk-in only or no consumer discovery." },
+        { "id": "active", "label": "Signs it is active", "weight": 2, "guidance": "1 = recent reviews, posts or current hours (last 12 months); 0.5 = some signs; 0 = none." },
+        { "id": "independent", "label": "Independent small business", "weight": 2, "guidance": "1 = single owner-operated or few outlets; 0 = chain, franchise or listed company." },
+        { "id": "weak_presence", "label": "Weak or missing own website", "weight": 2, "guidance": "1 = no website or an outdated one; 0.5 = decent site with gaps; 0 = strong modern site already." },
+        { "id": "not_served_elsewhere", "label": "Not already fully served elsewhere", "weight": 1, "guidance": "1 = only basic listings; 0 = a strong booking or marketplace presence already covers what a site would add." },
+        { "id": "contactable", "label": "Publicly contactable", "weight": 1, "guidance": "1 = public email or phone; 0 = none." },
+        { "id": "visual_offer", "label": "Offer benefits from showcasing", "weight": 1, "guidance": "1 = food, interiors, beauty, crafts, services with visible results; 0.5 = partly; 0 = not." }
+      ]
+    },
+    "auditRubric": {
+      "outdatedThreshold": 0.35,
+      "checks": [
+        { "id": "unreachable", "label": "Site does not load", "weight": 3 },
+        { "id": "not_mobile_friendly", "label": "Not mobile-friendly", "weight": 3 },
+        { "id": "no_https", "label": "No HTTPS", "weight": 2 },
+        { "id": "dated_tech", "label": "Dated design or technology", "weight": 2 },
+        { "id": "stale_copyright", "label": "Stale copyright year or content", "weight": 1 },
+        { "id": "slow", "label": "Slow to load (over 4 s)", "weight": 1 },
+        { "id": "heavy", "label": "Very heavy page (over 4 MB)", "weight": 1 },
+        { "id": "broken_links", "label": "Broken links", "weight": 1 },
+        { "id": "unclear_contact", "label": "No clear contact", "weight": 2 },
+        { "id": "no_cta", "label": "No clear call to action", "weight": 1 },
+        { "id": "poor_accessibility", "label": "Poor accessibility basics", "weight": 1 },
+        { "id": "console_errors", "label": "Script errors", "weight": 1 }
+      ]
+    },
+    "reviewChecklist": [
+      "Looks right on mobile and desktop",
+      "No leftover template text; every [[PLACEHOLDER]] is listed for Jon",
+      "Name, address, hours, phone, email and services match the recorded sources",
+      "No invented testimonials, reviews, prices, awards or claims",
+      "Links work; no external resources",
+      "Text contrast is readable",
+      "No console errors",
+      "Animation is smooth and switches off with reduced motion",
+      "Images are sharp, correctly cropped and their sources are recorded",
+      "Concept-preview banner is visible; the page is marked noindex"
+    ]
+  }
+}
