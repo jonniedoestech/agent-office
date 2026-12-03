@@ -40,6 +40,8 @@ export interface ClaudeConfig {
     /** Extra args before the CLI flags (e.g. a script path when claudeBin is node). Optional. */
     claudeBinArgs?: string[];
     agents: AgentSpec[];
+    /** Capability catalogue: pre-built roles offered as suggestions in the agent editor. */
+    roles?: Array<{ role: string; tier: Tier; webSearch?: boolean; fileAccess?: 'none' | 'read' | 'create'; docTypes?: string[]; whenToUse: string; brief: string }>;
     player?: PlayerSpec;
     rooms: {
         firstActivityDelayMs: number;

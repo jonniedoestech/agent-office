@@ -19,6 +19,8 @@ export interface FileGrant {
     /** Set only by the user, per task, in the Task Board. */
     allowEdits: boolean;
     allowDeletes: boolean;
+    /** Extra folders for this grant only (e.g. this task's output folder, read-only). */
+    extraRoots?: FileRoot[];
 }
 export interface AuditEntry {
     agentId: string; agentName: string; taskId: number | null;
@@ -85,7 +87,7 @@ export class FileGuard {
     }
 
     /** Why a real path is off-limits, or null. Checked on the real path, after junctions and symlinks are resolved. */
-    blockedReason(real: string): string | null {
+    blockedReason(real: string, extraAllowed: string[] = []): string | null {
         const parsed = path.parse(real);
         const segs = path.relative(parsed.root, real).split(/[\\/]+/).filter(Boolean).map(s => s.toLowerCase());
         if (segs.length && BLOCKED_TOP_DIRS.has(segs[0])) return `system folder (${segs[0]})`;
@@ -94,6 +96,7 @@ export class FileGuard {
         if (BLOCKED_DIRS.has(last)) return `protected folder (${last})`;
         if (BLOCKED_FILE.test(last) || BLOCKED_EXT.test(last)) return `sensitive file (${last})`;
         for (const p of this.opts.protectedDirs) {
+            if (extraAllowed.some(a => this.inside(a, real))) break; // a folder granted for this task (sensitive patterns above still apply)
             if (this.inside(p.dir, real) && !(p.except || []).some(e => this.inside(e, real))) return 'agent-office internal files';
         }
         if (this.inside(this.opts.safetyDir, real)) return 'backups and trash';
@@ -118,24 +121,26 @@ export class FileGuard {
     }
 
     /** Resolve an agent-supplied path to a real path inside an allowed root, or explain why not. */
-    async resolve(input: string): Promise<{ ok: true; real: string; root: FileRoot } | { ok: false; reason: string }> {
+    async resolve(input: string, g?: FileGrant): Promise<{ ok: true; real: string; root: FileRoot } | { ok: false; reason: string }> {
+        const roots = [...this.roots, ...(g?.extraRoots || [])];
+        const extra = (g?.extraRoots || []).map(r => path.resolve(r.path));
         const raw = String(input ?? '').trim();
         const bad = this.syntaxProblem(raw);
         if (bad) return { ok: false, reason: bad };
-        if (!this.roots.length) return { ok: false, reason: 'no folders are shared with agents' };
-        const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(this.roots[0].path, raw);
-        const lexicalBlock = this.blockedReason(abs);
+        if (!roots.length) return { ok: false, reason: 'no folders are shared with agents' };
+        const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(roots[0].path, raw);
+        const lexicalBlock = this.blockedReason(abs, extra);
         if (lexicalBlock) return { ok: false, reason: `blocked: ${lexicalBlock}` };
         const real = await this.realOf(abs);
-        for (const root of this.roots) {
+        for (const root of roots) {
             const rootReal = await this.realOf(path.resolve(root.path));
             if (this.inside(rootReal, real)) {
-                const why = this.blockedReason(real);
+                const why = this.blockedReason(real, extra);
                 if (why) return { ok: false, reason: `blocked: ${why}` };
                 return { ok: true, real, root };
             }
         }
-        return { ok: false, reason: real !== abs && this.roots.some(r => this.inside(path.resolve(r.path), abs))
+        return { ok: false, reason: real !== abs && roots.some(r => this.inside(path.resolve(r.path), abs))
             ? 'blocked: a link or junction points outside the allowed folders'
             : 'outside the allowed folders' };
     }
@@ -180,7 +185,7 @@ export class FileGuard {
     private async exists(p: string) { try { await fs.promises.lstat(p); return true; } catch { return false; } }
 
     private async writable(g: FileGrant, action: string, input: string): Promise<{ real: string } | OpResult> {
-        const r = await this.resolve(input);
+        const r = await this.resolve(input, g);
         if (!r.ok) return this.deny(g, action, input, r.reason);
         if (r.root.mode !== 'rw') return this.deny(g, action, r.real, 'this folder is shared read-only');
         return { real: r.real };
@@ -191,13 +196,13 @@ export class FileGuard {
     async listRoots(g: FileGrant): Promise<OpResult> {
         if (!this.canRead(g)) return this.deny(g, 'list', '(roots)', 'this agent has no file access');
         this.log(g, 'list', '(roots)', 'ok');
-        return { ok: true, text: this.roots.map((r, i) => `${r.path}  [${r.mode === 'rw' ? 'read-write' : 'read-only'}]${i === 0 ? '  (default workspace)' : ''}`).join('\n') };
+        return { ok: true, text: [...this.roots, ...(g.extraRoots || [])].map((r, i) => `${r.path}  [${r.mode === 'rw' ? 'read-write' : 'read-only'}]${i === 0 ? '  (default workspace)' : ''}`).join('\n') };
     }
 
     async list(g: FileGrant, input?: string): Promise<OpResult> {
         if (!input) return this.listRoots(g);
         if (!this.canRead(g)) return this.deny(g, 'list', input, 'this agent has no file access');
-        const r = await this.resolve(input);
+        const r = await this.resolve(input, g);
         if (!r.ok) return this.deny(g, 'list', input, r.reason);
         try {
             const entries = await fs.promises.readdir(r.real, { withFileTypes: true });
@@ -205,7 +210,7 @@ export class FileGuard {
             let hidden = 0;
             for (const e of entries) {
                 const full = path.join(r.real, e.name);
-                if (this.blockedReason(full)) { hidden++; continue; }
+                if (this.blockedReason(full, (g.extraRoots || []).map(x => path.resolve(x.path)))) { hidden++; continue; }
                 if (e.isDirectory()) lines.push(`[dir]  ${e.name}`);
                 else if (e.isSymbolicLink()) lines.push(`[link] ${e.name}`);
                 else { const st = await fs.promises.stat(full).catch(() => null); lines.push(`[file] ${e.name}  (${st ? st.size : '?'} bytes)`); }
@@ -217,7 +222,7 @@ export class FileGuard {
 
     async info(g: FileGrant, input: string): Promise<OpResult> {
         if (!this.canRead(g)) return this.deny(g, 'info', input, 'this agent has no file access');
-        const r = await this.resolve(input);
+        const r = await this.resolve(input, g);
         if (!r.ok) return this.deny(g, 'info', input, r.reason);
         try {
             const st = await fs.promises.stat(r.real);
@@ -229,7 +234,7 @@ export class FileGuard {
     /** Text of a file, one page at a time (no limit: follow next_offset to read everything). Office files are converted to text. */
     async read(g: FileGrant, input: string, offset = 0, extractText?: (file: string) => Promise<string | null>): Promise<OpResult> {
         if (!this.canRead(g)) return this.deny(g, 'read', input, 'this agent has no file access');
-        const r = await this.resolve(input);
+        const r = await this.resolve(input, g);
         if (!r.ok) return this.deny(g, 'read', input, r.reason);
         try {
             const buf = await fs.promises.readFile(r.real);
@@ -261,12 +266,13 @@ export class FileGuard {
         const q = String(query || '').toLowerCase();
         if (!q) return { ok: false, text: 'ERROR: empty query' };
         const starts: string[] = [];
+        const extraAllowed = (g.extraRoots || []).map(r => path.resolve(r.path));
         if (input) {
-            const r = await this.resolve(input);
+            const r = await this.resolve(input, g);
             if (!r.ok) return this.deny(g, 'search', input, r.reason);
             starts.push(r.real);
         } else {
-            for (const root of this.roots) starts.push(await this.realOf(path.resolve(root.path)));
+            for (const root of [...this.roots, ...(g.extraRoots || [])]) starts.push(await this.realOf(path.resolve(root.path)));
         }
         const hits: string[] = [];
         const skip = page * SEARCH_PAGE;
@@ -277,7 +283,7 @@ export class FileGuard {
             try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return true; }
             for (const e of entries) {
                 const full = path.join(dir, e.name);
-                if (this.blockedReason(full) || e.isSymbolicLink()) continue; // never follow links during a walk
+                if (this.blockedReason(full, extraAllowed) || e.isSymbolicLink()) continue; // never follow links during a walk
                 const nameHit = glob ? glob.test(e.name.toLowerCase()) : e.name.toLowerCase().includes(q);
                 if (nameHit) { if (found++ >= skip) hits.push(full); }
                 else if (content && e.isFile()) {
@@ -351,7 +357,7 @@ export class FileGuard {
     /** Copy to a new path (never over an existing file). Needs the create level. */
     async copy(g: FileGrant, from: string, to: string): Promise<OpResult> {
         if (!this.canCreate(g)) return this.deny(g, 'copy', from, 'this agent may not create files');
-        const src = await this.resolve(from);
+        const src = await this.resolve(from, g);
         if (!src.ok) return this.deny(g, 'copy', from, src.reason);
         const dst = await this.writable(g, 'copy', to);
         if ('ok' in dst) return dst;

@@ -28,10 +28,12 @@ export interface TaskRow {
     /** The user's per-task file permissions (set in the Task Board only). */
     allow_edits: number;
     allow_deletes: number;
+    /** JSON plan of a manager's step sequence: { managerId, steps, next, done }. */
+    plan: string | null;
 }
 
 /** Columns updateTask may write (whitelist: never interpolate caller-supplied column names). */
-const TASK_UPDATABLE = ['title', 'assigned_to', 'status', 'tier', 'brief', 'clarify', 'parent_id', 'output_dir', 'output_root', 'files', 'result', 'allow_edits', 'allow_deletes'] as const;
+const TASK_UPDATABLE = ['title', 'assigned_to', 'status', 'tier', 'brief', 'clarify', 'parent_id', 'output_dir', 'output_root', 'files', 'result', 'allow_edits', 'allow_deletes', 'plan'] as const;
 export type TaskUpdate = Partial<Pick<TaskRow, typeof TASK_UPDATABLE[number]>>;
 
 export interface AgentProfile {
@@ -137,7 +139,7 @@ export class MemoryStore {
         // Migrations for databases created by the upstream version.
         for (const col of ['tier TEXT', 'model TEXT', 'result TEXT', 'created_by TEXT', 'steps INTEGER NOT NULL DEFAULT 0',
             'brief TEXT', 'clarify TEXT', 'parent_id INTEGER', 'output_dir TEXT', 'output_root TEXT', 'files TEXT',
-            'allow_edits INTEGER NOT NULL DEFAULT 0', 'allow_deletes INTEGER NOT NULL DEFAULT 0']) {
+            'allow_edits INTEGER NOT NULL DEFAULT 0', 'allow_deletes INTEGER NOT NULL DEFAULT 0', 'plan TEXT']) {
             try { await this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch { /* exists */ }
         }
         try { await this.db.exec('ALTER TABLE memories ADD COLUMN embedding TEXT'); } catch { /* exists */ }

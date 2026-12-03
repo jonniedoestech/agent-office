@@ -3,7 +3,7 @@ import path from 'path';
 import { FileGuard, FileGrant, AuditEntry } from '../files/FileGuard';
 
 // Test area outside %TEMP% (AppData is always blocked by design).
-const BASE = path.resolve(__dirname, '../../.test-files');
+const BASE = path.resolve(__dirname, '../../.test-files/guard');
 const WS = path.join(BASE, 'workspace');          // default root, read-write
 const RO = path.join(BASE, 'readonly');           // extra root, read-only
 const OUTSIDE = path.join(BASE, 'outside');       // not shared
@@ -158,6 +158,18 @@ describe('changes need the user\'s task permission', () => {
         expect((await g.create(grant({ allowEdits: true }), 'notes.md', 'v3')).ok).toBe(true);
         expect((await g.move(grant({ allowEdits: true }), 'notes.md', 'archive/notes.md')).ok).toBe(true);
         expect(fs.existsSync(path.join(WS, 'archive', 'notes.md'))).toBe(true);
+    });
+    test("a task's own output folder (inside the protected install) is readable for that task only, never writable", async () => {
+        const out = path.join(APP, 'outputs', '2026-01-01_0000_task');
+        write(path.join(out, 'research.md'), 'RESEARCH');
+        write(path.join(out, '.env'), 'SECRET=1');
+        const g = guard();
+        const withOut = grant({ extraRoots: [{ path: out, mode: 'ro' }] });
+        expect((await g.read(withOut, path.join(out, 'research.md'))).text).toContain('RESEARCH');
+        expect((await g.read(grant(), path.join(out, 'research.md'))).ok).toBe(false);          // other tasks: no
+        expect((await g.create(withOut, path.join(out, 'x.md'), 'x')).ok).toBe(false);           // read-only
+        expect((await g.read(withOut, path.join(out, '.env'))).ok).toBe(false);                  // still sensitive
+        expect((await g.read(withOut, path.join(APP, 'config', 'claude.config.json'))).ok).toBe(false); // rest of install
     });
     test('with "Allow deletes": delete goes to the recoverable trash', async () => {
         const g = guard();
