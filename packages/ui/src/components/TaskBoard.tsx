@@ -11,6 +11,9 @@ interface TaskItem {
     result: string;
     questions?: ClarifyQuestion[];
     hasOutput?: boolean;
+    allowEdits?: boolean;
+    allowDeletes?: boolean;
+    topLevel?: boolean;
 }
 
 interface ClarifyQuestion { q: string; default: string }
@@ -87,6 +90,8 @@ export function TaskBoard() {
     const [roster, setRoster] = useState<RosterEntry[]>([]);
     const [usage, setUsage] = useState<Usage | null>(null);
     const [expanded, setExpanded] = useState<Record<number, boolean>>({});
+    const [allowEdits, setAllowEdits] = useState(false);
+    const [allowDeletes, setAllowDeletes] = useState(false);
 
     useEffect(() => {
         const checkRoom = setInterval(() => {
@@ -104,7 +109,9 @@ export function TaskBoard() {
                                 tier: data.tier ?? t.tier,
                                 model: data.model ?? t.model,
                                 result: data.result ?? t.result,
-                                questions: data.questions ?? (data.status === 'awaiting_clarification' ? t.questions : undefined)
+                                questions: data.questions ?? (data.status === 'awaiting_clarification' ? t.questions : undefined),
+                                allowEdits: typeof data.allowEdits === 'boolean' ? data.allowEdits : t.allowEdits,
+                                allowDeletes: typeof data.allowDeletes === 'boolean' ? data.allowDeletes : t.allowDeletes
                             } : t);
                         }
                         return [...prev, {
@@ -115,7 +122,9 @@ export function TaskBoard() {
                             tier: data.tier || '',
                             model: data.model || '',
                             result: data.result || '',
-                            questions: data.questions
+                            questions: data.questions,
+                            allowEdits: !!data.allowEdits,
+                            allowDeletes: !!data.allowDeletes
                         }];
                     });
                 });
@@ -129,7 +138,10 @@ export function TaskBoard() {
                         model: t.model || '',
                         result: t.result || '',
                         questions: t.status === 'awaiting_clarification' ? parseQuestions(t.clarify) : undefined,
-                        hasOutput: !!t.output_dir && !t.parent_id
+                        hasOutput: !!t.output_dir && !t.parent_id,
+                        allowEdits: !!t.allow_edits,
+                        allowDeletes: !!t.allow_deletes,
+                        topLevel: !t.parent_id
                     })));
                 });
                 room.onMessage('task-output', (o: { taskId: number }) => {
@@ -155,10 +167,21 @@ export function TaskBoard() {
             room.send('assign-task', {
                 title: newTask,
                 agentId: targetAgent === 'auto' ? undefined : targetAgent,
-                tier: tier === 'auto' ? undefined : tier
+                tier: tier === 'auto' ? undefined : tier,
+                allowEdits,
+                allowDeletes
             });
             setNewTask('');
+            setAllowEdits(false);
+            setAllowDeletes(false);
         }
+    };
+
+    const setPermissions = (task: TaskItem, edits: boolean, deletes: boolean) => {
+        const room = getColyseusRoom();
+        if (!room) return;
+        room.send('task-permissions', { taskId: task.id, allowEdits: edits, allowDeletes: deletes });
+        setTasks(prev => prev.map(t => (t.id === task.id ? { ...t, allowEdits: edits, allowDeletes: deletes } : t)));
     };
 
     const resume = () => {
@@ -250,6 +273,16 @@ export function TaskBoard() {
                         Assign
                     </button>
                 </div>
+                <div style={{ display: 'flex', gap: 12, marginTop: 6, fontSize: '10px', color: '#aaa' }}>
+                    <label title="Lets agents change, overwrite, rename or move existing files for this task. A backup is kept." style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={allowEdits} onChange={e => setAllowEdits(e.target.checked)} />
+                        ✏️ Allow edits
+                    </label>
+                    <label title="Lets agents delete files for this task. Deleted files go to a recoverable trash." style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={allowDeletes} onChange={e => setAllowDeletes(e.target.checked)} />
+                        🗑️ Allow deletes
+                    </label>
+                </div>
             </form>
 
             {/* Task List */}
@@ -306,6 +339,26 @@ export function TaskBoard() {
                                     </button>
                                 )}
                             </div>
+                            {(task.allowEdits || task.allowDeletes || (task.topLevel && task.status !== 'completed' && task.status !== 'blocked')) && (
+                                <div style={{ fontSize: '9px', marginTop: 3, display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                                    {task.allowEdits && <span style={{ padding: '0 6px', borderRadius: 8, backgroundColor: 'rgba(253,203,110,0.18)', color: '#fdcb6e' }}>✏️ edits</span>}
+                                    {task.allowDeletes && <span style={{ padding: '0 6px', borderRadius: 8, backgroundColor: 'rgba(225,112,85,0.2)', color: '#fab1a0' }}>🗑️ deletes</span>}
+                                    {task.topLevel && task.status !== 'completed' && task.status !== 'blocked' && (
+                                        <span style={{ marginLeft: 'auto', display: 'flex', gap: 4 }}>
+                                            <button type="button" title="Toggle: allow agents to edit existing files for this task"
+                                                onClick={() => setPermissions(task, !task.allowEdits, !!task.allowDeletes)}
+                                                style={{ background: 'none', border: '1px solid #555', borderRadius: 4, color: task.allowEdits ? '#fdcb6e' : '#888', fontSize: '9px', cursor: 'pointer', padding: '0 5px' }}>
+                                                ✏️ {task.allowEdits ? 'on' : 'off'}
+                                            </button>
+                                            <button type="button" title="Toggle: allow agents to delete files for this task"
+                                                onClick={() => setPermissions(task, !!task.allowEdits, !task.allowDeletes)}
+                                                style={{ background: 'none', border: '1px solid #555', borderRadius: 4, color: task.allowDeletes ? '#fab1a0' : '#888', fontSize: '9px', cursor: 'pointer', padding: '0 5px' }}>
+                                                🗑️ {task.allowDeletes ? 'on' : 'off'}
+                                            </button>
+                                        </span>
+                                    )}
+                                </div>
+                            )}
                             {task.status === 'awaiting_clarification' && task.questions && <ClarifyCard key={`c${task.id}`} task={task} />}
                             {hasResult && isOpen && (
                                 <div style={{

@@ -2,7 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { getColyseusRoom } from '../game/Game';
 
 interface OfficeStatus { paused: boolean; reason: string | null; simulated?: boolean; sleeping?: boolean }
-interface OutputSettings { outputRoot: string; autoOpen: boolean; defaultOutputRoot: string }
+interface FileRoot { path: string; mode: 'ro' | 'rw' }
+interface OutputSettings { outputRoot: string; autoOpen: boolean; defaultOutputRoot: string; defaultWorkspace?: string; fileRoots?: FileRoot[] }
 
 /** ⚙️ Settings: small panel, bottom-left. Holds the dev toggle for the out-of-credits sleep flow. */
 export function SettingsPanel() {
@@ -36,6 +37,24 @@ export function SettingsPanel() {
         if (!settings) return;
         setOutputRoot(settings.defaultOutputRoot);
         saveOutputRoot(settings.defaultOutputRoot);
+    };
+
+    const [newRootPath, setNewRootPath] = useState('');
+    const [newRootMode, setNewRootMode] = useState<'ro' | 'rw'>('ro');
+    const roots = settings?.fileRoots || [];
+    const saveRoots = (list: FileRoot[]) => {
+        setSettingsError(null);
+        setSettings(s => (s ? { ...s, fileRoots: list } : s));
+        getColyseusRoom()?.send('settings-save', { fileRoots: list });
+    };
+    const addRoot = () => {
+        const p = newRootPath.trim();
+        if (!p) return;
+        saveRoots([...roots, { path: p, mode: newRootMode }]);
+        setNewRootPath('');
+    };
+    const smallInput: React.CSSProperties = {
+        padding: '4px 6px', borderRadius: 5, border: '1px solid #555', backgroundColor: '#11122b', color: 'white', fontSize: '10px'
     };
 
     const btn: React.CSSProperties = {
@@ -82,6 +101,39 @@ export function SettingsPanel() {
                             Auto-open output when completed
                         </label>
                         {settingsError && <div style={{ color: '#fab1a0', marginTop: 6 }}>{settingsError}</div>}
+                    </div>
+                    <div style={{ borderTop: '1px solid #333', paddingTop: 8, marginBottom: 10 }}>
+                        <div style={{ fontWeight: 'bold', color: '#a29bfe', marginBottom: 4 }}>Shared folders</div>
+                        <div style={{ color: '#aaa', marginBottom: 4 }}>Default workspace (read-write)</div>
+                        <div style={{ fontFamily: 'monospace', fontSize: '10px', color: '#ddd', wordBreak: 'break-all', marginBottom: 6 }}>
+                            {settings?.defaultWorkspace || '...'}
+                        </div>
+                        {roots.map((r, i) => (
+                            <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 4 }}>
+                                <span title={r.path} style={{ flex: 1, minWidth: 0, fontFamily: 'monospace', fontSize: '10px', color: '#ddd', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{r.path}</span>
+                                <select aria-label="Folder mode" value={r.mode} style={smallInput}
+                                    onChange={e => saveRoots(roots.map((x, j) => (j === i ? { ...x, mode: e.target.value as 'ro' | 'rw' } : x)))}>
+                                    <option value="ro">Read-only</option>
+                                    <option value="rw">Read-write</option>
+                                </select>
+                                <button type="button" title="Remove folder" aria-label="Remove folder" onClick={() => saveRoots(roots.filter((_, j) => j !== i))}
+                                    style={{ background: 'none', border: 'none', color: '#fab1a0', cursor: 'pointer', fontSize: '11px', padding: '0 3px' }}>✕</button>
+                            </div>
+                        ))}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 4 }}>
+                            <input type="text" value={newRootPath} placeholder="Folder path" disabled={!settings}
+                                onChange={e => setNewRootPath(e.target.value)}
+                                onKeyDown={e => { if (e.key === 'Enter') addRoot(); }}
+                                style={{ ...smallInput, flex: 1, minWidth: 0, fontFamily: 'monospace' }} />
+                            <select aria-label="New folder mode" value={newRootMode} style={smallInput} onChange={e => setNewRootMode(e.target.value as 'ro' | 'rw')}>
+                                <option value="ro">Read-only</option>
+                                <option value="rw">Read-write</option>
+                            </select>
+                            <button type="button" disabled={!settings} onClick={addRoot} style={{ ...btn, backgroundColor: '#6c5ce7', padding: '4px 8px', fontSize: '10px' }}>Add</button>
+                        </div>
+                        <div style={{ color: '#888', fontSize: '10px', marginTop: 6 }}>
+                            Agents can only see these folders. Passwords, keys, browser data and system folders stay blocked.
+                        </div>
                     </div>
                     <div style={{ borderTop: '1px solid #333', paddingTop: 8 }}>
                         <div style={{ fontWeight: 'bold', color: '#fdcb6e', marginBottom: 4 }}>Developer</div>

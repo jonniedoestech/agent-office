@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { eventBus } from '../events';
 import { isPanelClosed, setPanelClosed } from './FloatingPanel';
+import { getColyseusRoom } from '../game/Game';
 
 const PANELS = [
     { id: 'office-chat', label: '💬 Chat', name: 'chat' },
-    { id: 'agent-pulse', label: '📈 Pulse', name: 'pulse' }
+    { id: 'agent-pulse', label: '📈 Pulse', name: 'pulse' },
+    { id: 'file-activity', label: '📁 Files', name: 'files' }
 ];
 
 export function PanelToolbar() {
@@ -12,6 +14,22 @@ export function PanelToolbar() {
         Object.fromEntries(PANELS.map((p) => [p.id, isPanelClosed(p.id)]))
     );
     const [unread, setUnread] = useState(0);
+    const [blockedNew, setBlockedNew] = useState(0);
+    const filesClosed = closed['file-activity'];
+    const filesClosedRef = React.useRef(filesClosed);
+    filesClosedRef.current = filesClosed;
+
+    useEffect(() => {
+        const t = setInterval(() => {
+            const room = getColyseusRoom();
+            if (!room) return;
+            room.onMessage('file-activity', (e: { result?: string }) => {
+                if (filesClosedRef.current && e?.result === 'blocked') setBlockedNew((n) => n + 1);
+            });
+            clearInterval(t);
+        }, 500);
+        return () => clearInterval(t);
+    }, []);
 
     useEffect(() => {
         const onVisibility = (e: Event) => {
@@ -19,6 +37,7 @@ export function PanelToolbar() {
             if (!id) return;
             setClosed((prev) => ({ ...prev, [id]: value }));
             if (id === 'office-chat' && !value) setUnread(0);
+            if (id === 'file-activity' && !value) setBlockedNew(0);
         };
         window.addEventListener('panel-visibility', onVisibility);
         return () => window.removeEventListener('panel-visibility', onVisibility);
@@ -61,6 +80,17 @@ export function PanelToolbar() {
                             fontSize: 10
                         }}>
                             {unread}
+                        </span>
+                    )}
+                    {p.id === 'file-activity' && filesClosed && blockedNew > 0 && (
+                        <span style={{
+                            marginLeft: 6,
+                            padding: '1px 6px',
+                            borderRadius: 8,
+                            background: '#e74c3c',
+                            fontSize: 10
+                        }}>
+                            {blockedNew}
                         </span>
                     )}
                 </button>

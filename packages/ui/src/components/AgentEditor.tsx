@@ -11,7 +11,19 @@ interface RosterEntry {
     head?: boolean;
     manager?: boolean;
     webSearch?: boolean;
+    fileAccess?: FileAccess;
+    docTypes?: string[];
+    whenToUse?: string;
 }
+
+type FileAccess = 'none' | 'read' | 'create';
+
+interface CatalogueEntry {
+    role: string; tier: string; webSearch: boolean; fileAccess: FileAccess;
+    docTypes: string[]; whenToUse: string; brief: string;
+}
+
+const DOC_TYPES = ['docx', 'pptx', 'xlsx', 'pdf', 'md', 'html', 'csv', 'png', 'svg'];
 
 /** Exactly 10 generic roles. Picking one pre-fills role + purpose; both stay editable. */
 export const ROLE_SUGGESTIONS: Array<{ role: string; purpose: string; web?: boolean }> = [
@@ -35,18 +47,23 @@ const inputStyle: React.CSSProperties = {
     border: '1px solid rgba(108,92,231,0.4)', borderRadius: 6, fontSize: '11px'
 };
 
-const emptyForm = { id: '', name: '', role: '', brief: '', tier: 'haiku', reportsTo: '', webSearch: false };
+const emptyForm = {
+    id: '', name: '', role: '', brief: '', tier: 'haiku', reportsTo: '', webSearch: false,
+    fileAccess: 'none' as FileAccess, docTypes: [] as string[], whenToUse: ''
+};
 
 export function AgentEditor() {
     const [roster, setRoster] = useState<RosterEntry[]>([]);
     const [open, setOpen] = useState(false);
     const [form, setForm] = useState<typeof emptyForm | null>(null);
     const [status, setStatus] = useState('');
+    const [catalogue, setCatalogue] = useState<CatalogueEntry[]>([]);
 
     useEffect(() => {
         const checkRoom = setInterval(() => {
             const room = getColyseusRoom();
             if (!room) return;
+            room.onMessage('role-catalogue', (c: CatalogueEntry[]) => setCatalogue(Array.isArray(c) ? c : []));
             room.onMessage('agents-sync', (agents: RosterEntry[]) => setRoster(Array.isArray(agents) ? agents : []));
             room.onMessage('agent-saved', (res: { ok: boolean; id?: string; error?: string }) => {
                 if (res.ok) { setStatus('✅ Saved'); setForm(null); }
@@ -60,7 +77,9 @@ export function AgentEditor() {
 
     const edit = (a: RosterEntry) => {
         setStatus('');
-        setForm({ id: a.id, name: a.name, role: a.role, brief: a.brief || '', tier: a.tier, reportsTo: a.reportsTo || '', webSearch: !!a.webSearch });
+        setForm({ id: a.id, name: a.name, role: a.role, brief: a.brief || '', tier: a.tier, reportsTo: a.reportsTo || '', webSearch: !!a.webSearch,
+            fileAccess: a.fileAccess || 'none', docTypes: a.docTypes || [], whenToUse: a.whenToUse || ''
+        });
     };
     const create = () => {
         setStatus('');
@@ -68,8 +87,22 @@ export function AgentEditor() {
         setForm({ ...emptyForm, reportsTo: head?.id || '' });
     };
     const pickRole = (role: string) => {
+        if (!form) return;
+        const c = catalogue.find(r => r.role === role);
+        if (c) {
+            setForm({
+                ...form, role: c.role, brief: c.brief, webSearch: !!c.webSearch,
+                tier: TIERS.includes(c.tier) ? c.tier : form.tier,
+                fileAccess: c.fileAccess || 'none', docTypes: c.docTypes || [], whenToUse: (c.whenToUse || '').slice(0, 160)
+            });
+            return;
+        }
         const s = ROLE_SUGGESTIONS.find(r => r.role === role);
-        if (s && form) setForm({ ...form, role: s.role, brief: s.purpose, webSearch: !!s.web });
+        if (s) setForm({ ...form, role: s.role, brief: s.purpose, webSearch: !!s.web });
+    };
+    const toggleDoc = (d: string) => {
+        if (!form) return;
+        setForm({ ...form, docTypes: form.docTypes.includes(d) ? form.docTypes.filter(x => x !== d) : [...form.docTypes, d] });
     };
     const save = (e: React.FormEvent) => {
         e.preventDefault();
@@ -79,7 +112,8 @@ export function AgentEditor() {
         setStatus('Saving...');
         room.send('agent-save', {
             id: form.id || undefined, name: form.name, role: form.role, brief: form.brief,
-            tier: form.tier, reportsTo: form.reportsTo || undefined, webSearch: form.webSearch
+            tier: form.tier, reportsTo: form.reportsTo || undefined, webSearch: form.webSearch,
+            fileAccess: form.fileAccess, docTypes: form.docTypes, whenToUse: form.whenToUse
         });
     };
 
@@ -125,7 +159,7 @@ export function AgentEditor() {
                     <label>Role suggestion</label>
                     <select aria-label="Role suggestion" style={inputStyle} value="" onChange={e => pickRole(e.target.value)}>
                         <option value="">Pick a role to pre-fill...</option>
-                        {ROLE_SUGGESTIONS.map(r => <option key={r.role} value={r.role}>{r.role}</option>)}
+                        {(catalogue.length ? catalogue.map(r => r.role) : ROLE_SUGGESTIONS.map(r => r.role)).map(r => <option key={r} value={r}>{r}</option>)}
                     </select>
                     <label>Role</label>
                     <input aria-label="Agent role" style={inputStyle} value={form.role} maxLength={60} onChange={e => setForm({ ...form, role: e.target.value })} />
@@ -136,6 +170,24 @@ export function AgentEditor() {
                         Can search the web
                     </label>
                     <div style={{ fontSize: '10px', color: '#aaa', marginBottom: 6 }}>Allows web search &amp; fetch only (no files or commands). Uses more tokens; lower step and budget caps apply.</div>
+                    <label>File access</label>
+                    <select aria-label="File access" style={{ ...inputStyle, marginBottom: 2 }} value={form.fileAccess} onChange={e => setForm({ ...form, fileAccess: e.target.value as FileAccess })}>
+                        <option value="none">No file access</option>
+                        <option value="read">Read files</option>
+                        <option value="create">Read + create new files</option>
+                    </select>
+                    <div style={{ fontSize: '10px', color: '#aaa', marginBottom: 6 }}>Changing or deleting existing files also needs Allow edits / Allow deletes on the task.</div>
+                    <label>Makes</label>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 10px', marginBottom: 6 }}>
+                        {DOC_TYPES.map(d => (
+                            <label key={d} style={{ display: 'flex', alignItems: 'center', gap: 3, cursor: 'pointer' }}>
+                                <input type="checkbox" aria-label={`Makes ${d}`} checked={form.docTypes.includes(d)} onChange={() => toggleDoc(d)} />
+                                {d}
+                            </label>
+                        ))}
+                    </div>
+                    <label>When to use</label>
+                    <input aria-label="When to use" style={inputStyle} value={form.whenToUse} maxLength={160} onChange={e => setForm({ ...form, whenToUse: e.target.value })} />
                     <div style={{ display: 'flex', gap: 6 }}>
                         <div style={{ flex: 1 }}>
                             <label>Model tier</label>

@@ -9,6 +9,7 @@ import { OfficeStatusBanner } from './components/OfficeStatusBanner';
 import { TaskCompletedCard } from './components/TaskCompletedCard';
 import { SettingsPanel } from './components/SettingsPanel';
 import { ConnectionBanner } from './components/ConnectionBanner';
+import { FileActivityPanel } from './components/FileActivityPanel';
 
 export function App() {
     return (
@@ -23,6 +24,7 @@ export function App() {
             <AgentEditor />
             <SystemLog />
             <AgentPulseBoard />
+            <FileActivityPanel />
             <OfficeStatusBanner />
             <ConnectionBanner />
             <TaskCompletedCard />
