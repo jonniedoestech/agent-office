@@ -6,7 +6,8 @@ import { getColyseusRoom } from '../game/Game';
 const PANELS = [
     { id: 'office-chat', label: '💬 Chat', name: 'chat' },
     { id: 'agent-pulse', label: '📈 Pulse', name: 'pulse' },
-    { id: 'file-activity', label: '📁 Files', name: 'files' }
+    { id: 'file-activity', label: '📁 Files', name: 'files' },
+    { id: 'lead-board', label: '🌐 Leads', name: 'leads' }
 ];
 
 export function PanelToolbar() {
@@ -15,6 +16,7 @@ export function PanelToolbar() {
     );
     const [unread, setUnread] = useState(0);
     const [blockedNew, setBlockedNew] = useState(0);
+    const [hasWorkflow, setHasWorkflow] = useState(false);
     const filesClosed = closed['file-activity'];
     const filesClosedRef = React.useRef(filesClosed);
     filesClosedRef.current = filesClosed;
@@ -23,6 +25,7 @@ export function PanelToolbar() {
         const t = setInterval(() => {
             const room = getColyseusRoom();
             if (!room) return;
+            room.onMessage('workflow-sync', () => setHasWorkflow(true));
             room.onMessage('file-activity', (e: { result?: string }) => {
                 if (filesClosedRef.current && e?.result === 'blocked') setBlockedNew((n) => n + 1);
             });
@@ -53,7 +56,7 @@ export function PanelToolbar() {
 
     return (
         <div style={{ position: 'absolute', left: 116, bottom: 92, zIndex: 13, display: 'flex', gap: 6 }}>
-            {PANELS.map((p) => (
+            {PANELS.filter((p) => p.id !== 'lead-board' || hasWorkflow).map((p) => (
                 <button
                     key={p.id}
                     onClick={() => setPanelClosed(p.id, !closed[p.id])}

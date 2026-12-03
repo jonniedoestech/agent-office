@@ -11,6 +11,9 @@ import { SettingsPanel } from './components/SettingsPanel';
 import { ConnectionBanner } from './components/ConnectionBanner';
 import { FileActivityPanel } from './components/FileActivityPanel';
 
+import { LevelSwitcher } from './components/LevelSwitcher';
+import { LeadBoard } from './components/LeadBoard';
+
 export function App() {
     return (
         <>
@@ -29,6 +32,8 @@ export function App() {
             <ConnectionBanner />
             <TaskCompletedCard />
             <SettingsPanel />
+            <LevelSwitcher />
+            <LeadBoard />
         </>
     );
 }
