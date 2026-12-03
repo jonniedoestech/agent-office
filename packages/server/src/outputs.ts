@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
+import { renderDocument, validateDocument, docSpecFromMarkdown, deckSpecFromMarkdown } from './docs';
 
 /**
  * Task output folders: naming and path safety. Agents are text-only; the server writes their deliverables.
@@ -51,7 +52,7 @@ export function sanitizeFileName(name: unknown, fallbackExt = '.md'): string | n
 }
 
 /** Files that may be opened directly. Anything else (scripts, executables, unknown) only ever opens its folder. */
-export const SAFE_OPEN_EXTENSIONS = new Set(['.md', '.txt', '.pdf', '.html', '.csv', '.xlsx', '.docx', '.png', '.jpg', '.svg', '.json']);
+export const SAFE_OPEN_EXTENSIONS = new Set(['.md', '.txt', '.pdf', '.html', '.csv', '.xlsx', '.docx', '.pptx', '.png', '.jpg', '.svg', '.json']);
 
 export function isSafeToOpen(file: string): boolean {
     return SAFE_OPEN_EXTENSIONS.has(path.extname(file).toLowerCase());
@@ -100,22 +101,63 @@ export const README_NAME = 'README_SUMMARY.md';
 
 export interface OutputFile { name: string; size: number; safe: boolean }
 
-/** Write files into `dir` (never overwriting, never outside it). Returns the names actually written. */
-export async function writeDeliverables(dir: string, files: Array<{ name?: unknown; content?: unknown }>): Promise<string[]> {
+/** Formats the server renders from a JSON spec (agents are text-only). */
+const RENDERED = new Set(['.docx', '.pptx', '.xlsx', '.pdf', '.png', '.svg']);
+const SPEC_TEXT = new Set(['.html', '.md', '.csv']);
+
+/** Turn one agent file into bytes: render specs (or Markdown fallbacks) and re-open them to check they are valid. */
+async function produceFile(name: string, f: { content?: unknown; spec?: unknown }): Promise<{ name: string; data: string | Buffer; problems: string[] }> {
+    const ext = path.extname(name).toLowerCase();
+    const stem = name.slice(0, -ext.length);
+    const content = typeof f?.content === 'string' ? f.content : '';
+    const spec = f?.spec && typeof f.spec === 'object' ? f.spec : null;
+    const tryRender = async (s: unknown): Promise<{ data: Buffer; problems: string[] } | null> => {
+        try {
+            const out = await renderDocument(name, s);
+            const check = await validateDocument(name, out.buffer);
+            return { data: out.buffer, problems: [...out.warnings.map(w => `${name}: ${w}`), ...check.problems.map(p => `${name}: ${p}`)].slice(0, 8).concat(check.ok ? [] : ['INVALID']) };
+        } catch (e: any) { return { data: Buffer.alloc(0), problems: [`${name}: could not render (${String(e?.message || e).slice(0, 120)})`, 'INVALID'] }; }
+    };
+    let rendered: { data: Buffer; problems: string[] } | null = null;
+    if (spec && (RENDERED.has(ext) || SPEC_TEXT.has(ext))) rendered = await tryRender(spec);
+    else if (RENDERED.has(ext) && content.trim()) {
+        if (ext === '.svg' && /^\s*<(\?xml|svg)/i.test(content)) return { name, data: content, problems: [] };
+        if (ext === '.docx' || ext === '.pdf') rendered = await tryRender(docSpecFromMarkdown(content, stem));
+        else if (ext === '.pptx') rendered = await tryRender(deckSpecFromMarkdown(content, stem));
+        else if (ext === '.xlsx') {
+            const lines = content.trim().split(/\r?\n/).map(l => l.split(/\t|,/).map(c => c.trim()));
+            rendered = await tryRender({ sheets: [{ name: stem, columns: lines[0], rows: lines.slice(1) }] });
+        } else rendered = { data: Buffer.alloc(0), problems: [`${name}: no chart/diagram spec was given`, 'INVALID'] };
+    }
+    if (rendered) {
+        if (!rendered.problems.includes('INVALID')) return { name, data: rendered.data, problems: rendered.problems };
+        // Never hand over a broken file: keep the content readable as Markdown and say what went wrong.
+        const body = content || (spec ? '```json\n' + JSON.stringify(spec, null, 2) + '\n```' : '');
+        return { name: `${stem}.md`, data: `# ${stem}\n\n> ${name} could not be produced, so its content is saved here instead.\n\n${body}\n`, problems: rendered.problems.filter(p => p !== 'INVALID') };
+    }
+    if (WRITABLE_TEXT.has(ext)) return { name, data: content.slice(0, MAX_FILE_CHARS), problems: [] };
+    return { name: `${stem}.md`, data: content.slice(0, MAX_FILE_CHARS), problems: [] };
+}
+
+/** Write files into `dir` (never overwriting, never outside it). Returns the names written and any problems found. */
+export async function writeDeliverables(dir: string, files: Array<{ name?: unknown; content?: unknown; spec?: unknown }>): Promise<{ written: string[]; problems: string[] }> {
     await fs.promises.mkdir(dir, { recursive: true });
     const written: string[] = [];
+    const problems: string[] = [];
     for (const [i, f] of files.slice(0, MAX_FILES).entries()) {
         let name = sanitizeFileName(f?.name) || `file-${i + 1}.md`;
-        const ext = path.extname(name).toLowerCase();
-        if (!WRITABLE_TEXT.has(ext)) name = `${name.slice(0, -ext.length)}.md`;
+        if (!WRITABLE_TEXT.has(path.extname(name).toLowerCase()) && !RENDERED.has(path.extname(name).toLowerCase())) name = `${name.slice(0, -path.extname(name).length)}.md`;
+        const made = await produceFile(name, f);
+        problems.push(...made.problems);
+        name = made.name;
         if (name.toLowerCase() === README_NAME.toLowerCase()) name = 'README_agent.md';
-        const content = String(f?.content ?? '').slice(0, MAX_FILE_CHARS);
+        const content = made.data;
         for (let n = 1; n < 100; n++) {
             const candidate = n === 1 ? name : `${name.slice(0, -path.extname(name).length)}-${n}${path.extname(name)}`;
             const target = resolveInside(dir, candidate);
             if (!target) break;
             try {
-                await fs.promises.writeFile(target, content, { encoding: 'utf8', flag: 'wx' }); // wx: never overwrite
+                await fs.promises.writeFile(target, content, typeof content === 'string' ? { encoding: 'utf8', flag: 'wx' } : { flag: 'wx' }); // wx: never overwrite
                 written.push(candidate);
                 break;
             } catch (e: any) {
@@ -123,7 +165,7 @@ export async function writeDeliverables(dir: string, files: Array<{ name?: unkno
             }
         }
     }
-    return written;
+    return { written, problems };
 }
 
 export async function listOutputFiles(dir: string): Promise<OutputFile[]> {
