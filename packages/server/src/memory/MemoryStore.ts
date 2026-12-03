@@ -327,7 +327,8 @@ export class MemoryStore {
 
     async recentFileAudit(limit = 200): Promise<any[]> {
         if (!this.db) return [];
-        return this.db.all('SELECT * FROM file_audit ORDER BY id DESC LIMIT ?', [limit]);
+        // SQLite stores UTC without a zone; send ISO with Z so the UI shows local time.
+        return this.db.all("SELECT id, strftime('%Y-%m-%dT%H:%M:%SZ', at) AS at, agent_id, agent_name, task_id, action, path, result, detail FROM file_audit ORDER BY id DESC LIMIT ?", [limit]);
     }
 
     async getSetting(key: string): Promise<string | undefined> {
