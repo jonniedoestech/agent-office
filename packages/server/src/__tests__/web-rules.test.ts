@@ -83,6 +83,11 @@ describe('outreach honesty (enforced in code)', () => {
         expect(issues).toMatch(/official or live/);
         expect(issues).toMatch(/boss@other\.com/);
     });
+    test('saying the preview is NOT official or live is fine; claiming it is gets flagged', () => {
+        const ok = good + " To be clear, it isn't live and it isn't an official site for your company.";
+        expect(checkOutreach({ body: ok }, { name: 'Jon' }, lead)).toEqual([]);
+        expect(checkOutreach({ body: good + ' This is the official site of Kopi Corner.' }, { name: 'Jon' }, lead).join(' ')).toMatch(/official/);
+    });
     test('the .eml is an unsent draft with attachments; notes flag PDPA, Spam Control Act and DNC', () => {
         const eml = buildEmlDraft({ from: 'Jon <jon@x.sg>', to: 'hello@kopi.sg', subject: 'Idea', text: good, html: '<p>x</p>', attachments: [] });
         expect(eml).toMatch(/^X-Unsent: 1\r\n/);

@@ -126,3 +126,12 @@ describe('web pipeline (scripted agents, real browser QA)', () => {
         expect(h.calls.filter(c => c.step === 'fix').length).toBeGreaterThanOrEqual(1);
     });
 });
+
+describe('Jon\'s actions', () => {
+    test('two searches sent at the same moment are both queued', async () => {
+        const h = await harness({});
+        const client: any = { send: () => {} };
+        await Promise.all([h.wf.onMessage(client, { action: 'search', query: 'florists' }), h.wf.onMessage(client, { action: 'search', query: 'tailors' })]);
+        expect((await h.wf.snapshot() as any).queue).toEqual(['florists', 'tailors']);
+    });
+});

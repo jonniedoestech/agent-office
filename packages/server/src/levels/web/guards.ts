@@ -31,7 +31,10 @@ export function checkOutreach(draft: { subject?: string; body: string }, sender:
     if (!OPT_OUT.test(draft.body)) issues.push('No simple way to opt out.');
     if (sender.name && !draft.body.includes(sender.name)) issues.push(`Does not say clearly that it is from ${sender.name}.`);
     if (!/concept|preview|mock-?up|sample/i.test(draft.body)) issues.push('Does not say the site is a concept preview.');
-    if (/official|your new website is live|we (have )?launched/i.test(text)) issues.push('Implies the preview is official or live.');
+    // Affirmative claims only: "it isn't an official site" is exactly what we want to say.
+    const claimsOfficial = text.split(/(?<=[.!?\n])\s*/).some(s =>
+        /\bofficial\b|\b(is|are) (now )?live\b|we (have )?launched|has been published/i.test(s) && !/\b(not|isn'?t|aren'?t|never|no|nothing)\b/i.test(s));
+    if (claimsOfficial) issues.push('Implies the preview is official or live.');
     const u = text.match(URGENCY); if (u) issues.push(`Fake urgency: "${u[0]}".`);
     const o = text.match(OVERCLAIM); if (o) issues.push(`Misleading claim: "${o[0]}".`);
     if (lead.email && /@/.test(draft.body)) {

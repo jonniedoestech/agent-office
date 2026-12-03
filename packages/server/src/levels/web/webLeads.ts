@@ -118,6 +118,22 @@ JSON: {"hardSkips":[],"hardSkipReason":"","criteria":[{"id":"","score":0,"reason
         const dir = sub(l, 'audit');
         const a = await auditSite(l.website, dir);
         const scored = scoreAudit(a, cfg.auditRubric);
+        // A site the checker could not load (down, or refusing automated visitors) is not evidence of being outdated.
+        // We do not try to get around bot protection; Jon checks such sites himself.
+        // ...except a broken security certificate: visitors really do get a warning page, which a new site fixes.
+        const certProblem = !a.ok && /certificate|ERR_CERT|SSL_|TLS/i.test(`${a.title} ${a.textSample.slice(0, 800)} ${a.consoleErrors.join(' ')}`);
+        if (certProblem) {
+            scored.findings.push({ id: 'invalid_certificate', label: 'Invalid or expired security certificate', weight: 3, failed: true, evidence: `Visitors get a security warning instead of the site ("${a.title}")` } as any);
+            scored.score = Math.max(scored.score, cfg.auditRubric.outdatedThreshold);
+        }
+        if (!a.ok && !certProblem) {
+            const reason = `Website could not be checked (${a.consoleErrors[0] || `status ${a.status}`}): it may be down or refuse automated checks. Check it yourself; press Retry to try again.`;
+            writeIn(l, 'audit/audit.json', JSON.stringify({ audit: a, scored }, null, 2));
+            await store.update(l.id, { audit: { score: null, outdated: false, unreachable: true, findings: scored.findings }, audit_score: null, audit_outdated: 0, skip_reason: reason });
+            await store.setStage(l.id, 'skipped', 'Quinn', reason);
+            svc.setActivity(role('Qualifier & Site Auditor')!, '');
+            return;
+        }
         const outdated = scored.score >= cfg.auditRubric.outdatedThreshold;
         // The business's own images (public site) for a private pitch; provenance recorded, copyright flagged.
         const cands = [...(a.ogImage ? [{ src: a.ogImage }] : []), ...a.images].filter(c => isPublicHttpUrl(c.src));
@@ -181,6 +197,7 @@ JSON: {"hardSkips":[],"hardSkipReason":"","criteria":[{"id":"","score":0,"reason
 - At the very top a visible banner element <div data-concept-banner> with the text: "Concept preview by ${sender} for a private pitch, not the official website of the business."
 - Use ONLY the recorded facts. Never invent testimonials, reviews, ratings, prices, awards, addresses, hours, years or claims. Anything a section needs but the facts lack: a visible placeholder exactly like [[PLACEHOLDER: what is needed]] wrapped in <mark class="ph">.
 - Contact links (tel:, mailto:, wa.me) only with the recorded phone/email.
+- Write in the business's own voice (it is a concept of THEIR site): facts from their own pages or listings may be stated plainly. Placeholder images: alt text must say "Placeholder image: ..." and never describe work that is not shown.
 - Mobile-first and responsive with no horizontal scrolling; semantic HTML; text contrast at least 4.5:1; visible focus styles; every <img> has alt text.
 - Animation: tasteful and smooth (CSS transitions/transforms, IntersectionObserver reveals, a subtle hero motion); content must be visible without JavaScript; with prefers-reduced-motion: reduce, turn animations off and show everything immediately.
 - Fast: small CSS/JS, no heavy effects.`;
@@ -257,7 +274,8 @@ JSON: {"files":[{"name":"index.html|styles.css|script.js","content":"full file"}
         const q = await qaSite(siteDir, factsFor(l), sub(l, 'qa'));
         writeIn(l, 'qa/qa-report.json', JSON.stringify(q, null, 2));
         const html = fs.readFileSync(path.join(siteDir, 'index.html'), 'utf8');
-        const placeholders = [...new Set(html.match(PLACEHOLDER_RE) || [])];
+        const markers = html.match(PLACEHOLDER_RE) || [];
+        const placeholders = [...new Set(markers)];
         const brief = (await svc.getSetting('web.designBrief')) || '';
         // QA Reviewer
         svc.setActivity(role('QA Reviewer')!, `🔍 QA #${l.id}`);
@@ -275,14 +293,19 @@ JSON: {"pass":true,"issues":[{"severity":"error|warn","problem":"","fix":""}]}`)
         const lee = head();
         svc.setActivity(lee!, `👀 reviewing #${l.id}`);
         const verdict = parseJson(await ask(lee, 'leeReview', 'Reply with ONE JSON object only.',
-            `Final check before this concept preview for ${l.name} goes to Jon. Look for clear issues only: invented facts, wrong details, anything misleading, broken layout, missing concept banner, unprofessional copy.
-Automated report:\n${qaSummary(q)}\nQA reviewer: ${JSON.stringify(rex).slice(0, 2000)}\nVisible placeholders for Jon: ${placeholders.join(', ') || 'none'}\nRecorded facts:\n${factsBlock(l)}\nindex.html:\n${html}
+            `Final check before this concept preview for ${l.name} goes to Jon. It is written in the business's own voice; facts that appear in the recorded facts are fine stated plainly (no attribution needed). Flag clear issues only: details NOT in the recorded facts, wrong details, anything misleading (e.g. placeholder images described as real work), broken layout, missing concept banner, unprofessional copy. Visible placeholders are expected; Jon fills them in. Unverified-credential notes belong in notesForJon, not in issues. Judge only the page itself: never raise issues about the automated report, lists or counts (the placeholder list below is the complete, authoritative one).
+Automated report:\n${qaSummary({ ...q, checks: q.checks.filter(c => c.id !== 'placeholders') })}\nQA reviewer: ${JSON.stringify(rex).slice(0, 2000)}\nVisible placeholders for Jon, complete list (${placeholders.length} distinct, ${markers.length} markers in the page incl. repeats): ${placeholders.join(', ') || 'none'}\nRecorded facts:\n${factsBlock(l)}\nindex.html:\n${html}
 JSON: {"approve":true,"issues":["clear issue -> fix"],"notesForJon":"one or two lines"}`)) || { approve: false, issues: ['no answer'] };
         svc.setActivity(lee!, '');
         await store.update(l.id, { review: { ...reviewRec, lee: verdict } });
-        const leeIssues: string[] = Array.isArray(verdict.issues) ? verdict.issues.map((x: unknown) => String(x)) : [];
-        if (!verdict.approve && l.fix_rounds < cfg.maxFixRounds + 1) { await fix(l, [...leeIssues, ...errors], 'Mr Lee'); return; }
-        if (!verdict.approve || errors.length) {
+        const allLeeIssues: string[] = Array.isArray(verdict.issues) ? verdict.issues.map((x: unknown) => String(x)) : [];
+        // Remarks about our own reports/lists are not problems in the page: they never block, they go to Jon's notes.
+        const aboutReports = (s: string) => /placeholder (report|list|inventory|count|handoff)|automated (placeholder )?report|lists only|incomplete (list|inventory)|markers? (count|listed)/i.test(s);
+        const leeIssues = allLeeIssues.filter(i => !aboutReports(i));
+        if (allLeeIssues.length !== leeIssues.length) verdict.notesForJon = `${verdict.notesForJon || ''} (Placeholder list: ${placeholders.length} distinct, see README.)`.trim();
+        const approved = !!verdict.approve || (leeIssues.length === 0 && allLeeIssues.length > 0);
+        if (!approved && l.fix_rounds < cfg.maxFixRounds + 1) { await fix(l, [...leeIssues, ...errors], 'Mr Lee'); return; }
+        if (!approved || errors.length) {
             const why = `Not approved after fixes: ${[...leeIssues, ...errors].slice(0, 4).join('; ')}`;
             await store.update(l.id, { my_notes: null });
             await store.setStage(l.id, 'needs_changes', 'Mr Lee', why);
@@ -451,8 +474,12 @@ ${l.evidence.map(e => `- ${e.fact} (${e.source})`).join('\n')}
         };
     }
 
+    // Jon's actions run one at a time: two quick clicks must never overwrite each other's settings (e.g. the queue).
+    let actions: Promise<void> = Promise.resolve();
+    const serialOnMessage = (client: Client, m: any) => (actions = actions.then(() => onMessage(client, m)).catch(e => { client.send('workflow-error', { message: String(e?.message || e).slice(0, 300) }); }));
+
     return {
         async init() { store = new LeadStore(svc.db()); await store.init(); },
-        tick, onMessage, snapshot,
+        tick, onMessage: serialOnMessage, snapshot,
     };
 }
