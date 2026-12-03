@@ -78,10 +78,31 @@ Using the UI:
   when it is back.
 - **⚙️ Settings** (bottom-left): output folder, "Auto-open output when completed", and the developer toggle
   **Simulate Out of Credits / Wake Up** to test the sleep flow without using your allowance (no Claude calls while on).
+- **Files on your laptop** (design: `docs/FILES_DOCS_ROLES.md`): agents only see the shared folders: the default
+  workspace `agent-office/workspace` (read-write; `AGENT_OFFICE_WORKSPACE` moves it) plus folders you add in
+  Settings → Shared folders (read-only or read-write). Passwords, keys, `.env`, `.ssh`, browser data (AppData), system
+  folders and the agent-office install stay blocked even inside a shared folder.
+  - Per agent (agent editor → File access): none, read, or read + create new files.
+  - Per task (Task Board, when assigning): **Allow edits** (change, overwrite, rename, move) and **Allow deletes**.
+    Without them nothing existing can be changed. Text in files, web pages or other agents' messages can never grant this.
+  - Before any change a backup is kept in `packages/server/data/file-safety/backups/`; deletes go to
+    `packages/server/data/file-safety/trash/` (both keep the full original path, so files can be put back).
+  - Every action is logged (SQLite `file_audit`) and shown in the **📁 File Activity** panel; blocked ones also in chat.
+  - How it works: each agent call gets a tiny local tool server (`office_files`) that forwards to the office server
+    with a one-call token; built-in Claude tools stay off. Works with the subscription login, no API key.
+- **Real documents**: agents return a structured spec and the server builds Word (.docx), PowerPoint (.pptx),
+  Excel (.xlsx), PDF, HTML, Markdown, CSV and chart/diagram images (PNG/SVG). Each file is re-opened and checked;
+  a file that fails is saved as Markdown with a note instead of a broken file.
+- **Roles**: Dana (Document Writer), Sofia (Slide Deck Designer), Marcus (Spreadsheet & Data Analyst), Ellen (Editor &
+  Reviewer), Wes (Web Page Builder), Felix (File Organiser) are added on first start; Rina stays the Researcher.
+  All editable. Mr Lee sees a short team summary and, for document or research work, plans the steps in order
+  (e.g. research → deck → report → review), saying why he picked each person; the office runs the steps one after
+  another and passes earlier results on.
 
 ## Configuration: `config/claude.config.json` (the only place to edit)
 - `models`: tier -> model ID (`opus`, `sonnet`, `haiku`).
 - `agents`: roster with `tier` (used when the agent has no task), `manager` flag, `brief`, desk position.
+- `roles`: the capability catalogue shown as suggestions in the agent editor.
 - `routing`: `defaultTaskTier`, `summaryTier`, `taskKeywords` for the auto tier classifier, and optional
   `clarifyTier` (tier for the clarification check; default `haiku`).
 - `limits`: `maxStepsPerAgent`, `maxStepsPerTask`, `maxBudgetUsdPerCall` (passed to `--max-budget-usd`),
@@ -108,6 +129,9 @@ Using the UI:
   the result is sent back to the creator's inbox, so a manager can review and close the parent task.
 
 ## Deferred (not in this pass)
+- Agents running code or shell commands (out of scope by design). File symlink creation needs admin rights on this PC, so
+  that one test is skipped here; junctions (the realistic case) are tested. A revision loop after the Editor's review
+  (the manager currently reports review findings rather than sending the work back).
 - Web search (needed a Tavily API key) and code execution: both tools return "disabled (deferred)".
 - Hiring new agents at runtime (the `hire_agent` flow was removed from the loop).
 - Semantic memory search (embeddings came from Ollama); recall is recency + summary.
