@@ -86,7 +86,7 @@ export class OfficeRoom extends Room<OfficeState> {
     /** File access (Part A): the guard, extra shared folders from Settings, and live per-call tokens. */
     private fileGuard!: FileGuard;
     private extraRoots: FileRoot[] = [];
-    private fileTokens: Map<string, { agentId: string; taskId: number | null; expires: number }> = new Map();
+    private fileTokens: Map<string, { agentId: string; taskId: number | null; expires: number; last?: string; repeats?: number }> = new Map();
     /** Set when the roster could not be loaded or an agent could not be started; shown in the UI banner. */
     private rosterError = '';
     private readonly startedAt = new Date().toISOString();
@@ -233,7 +233,7 @@ export class OfficeRoom extends Room<OfficeState> {
         // Requests to the Manager (or Auto-assign) pass the clarification gate first; a task given straight to a
         // named worker skips it (you already decided who does what).
         this.onMessage('assign-task', async (client, message) => {
-            const title = String(message?.title || '').trim().slice(0, 300);
+            const title = String(message?.title || '').trim().slice(0, 2000);
             if (!title) return;
             const requestedAgent = message?.agentId && this.coreAgents.has(message.agentId) ? String(message.agentId) : null;
             const requestedTier = isTier(message?.tier) ? message.tier : null;
@@ -429,7 +429,14 @@ export class OfficeRoom extends Room<OfficeState> {
         const entry = token ? this.fileTokens.get(token) : undefined;
         if (!entry || entry.expires < Date.now()) return { ok: false, text: 'BLOCKED: invalid or expired file-tool token' };
         const grant = await this.fileGrantFor(entry.agentId, entry.taskId);
-        return runFileTool(this.fileGuard, grant, tool, args, this.extractText);
+        if (process.env.AGENT_OFFICE_FILES_DEBUG) console.log(`[Files:debug] ${grant.agentName} ${tool} ${JSON.stringify(args).slice(0, 300)}`);
+        const result = await runFileTool(this.fileGuard, grant, tool, args, this.extractText);
+        // Not a limit: the same call repeated in a row just gets a reminder that nothing changed.
+        const sig = `${tool}:${JSON.stringify(args)}`;
+        entry.repeats = entry.last === sig ? (entry.repeats || 1) + 1 : 1;
+        entry.last = sig;
+        if (entry.repeats >= 3) return { ...result, text: `${result.text}\n[Note: this exact call has now run ${entry.repeats} times in a row with the same result. If you have what you need, reply with your JSON (deliverables go in its "files" array).]` };
+        return result;
     }
 
     /** Hook for Word/Excel/PowerPoint text extraction (set up with document support). */
@@ -1233,7 +1240,7 @@ export class OfficeRoom extends Room<OfficeState> {
                 maxBudgetUsd: 0.05,
                 messages: [
                     { role: 'system', content: 'You are the clarification gate for an office manager. Decide if a task request is specific enough to produce high-quality output. Check: objective, deliverable/format, scope, constraints, and local input files only if the request mentions them. Reply with ONE JSON object only, no prose.' },
-                    { role: 'user', content: `Request: "${task.title}"\nReply exactly: {"clear":true|false,"questions":[{"q":"<=15 words","default":"<=12 words"}],"brief":{"goal":"<=25 words","format":"e.g. Markdown report","outputFiles":["name.ext"],"constraints":["<=12 words"]}}\nRules: clear=true unless a missing detail would likely change the deliverable. If not clear, ask 2-4 high-impact questions, each with a sensible default. outputFiles: 1-3 short file names (.md .txt .csv .json .html .svg). Fill the brief assuming the defaults.` },
+                    { role: 'user', content: `Request: "${task.title}"\nReply exactly: {"clear":true|false,"questions":[{"q":"<=15 words","default":"<=12 words"}],"brief":{"goal":"<=25 words","format":"e.g. Markdown report","outputFiles":["name.ext"],"constraints":["<=12 words"]}}\nRules: clear=true unless a missing detail would likely change the deliverable. If not clear, ask 2-4 high-impact questions, each with a sensible default. outputFiles: 1-3 short file names in the format the user asked for (.docx Word, .pptx slides, .xlsx Excel, .pdf, .html, .csv, .png/.svg chart, .md notes); a slide deck is .pptx and a Word report is .docx. Fill the brief assuming the defaults.` },
                 ],
             });
             this.recordUsage(head ? this.agentSpecs.get(head)!.name : 'Manager', `clarify#${taskId}`, tier, { model: res.model || this.cfg.models[tier], costUsd: res.costUsd || 0, inTok: res.usage.prompt, outTok: res.usage.completion });
@@ -1495,7 +1502,8 @@ export class OfficeRoom extends Room<OfficeState> {
         this.steps.set(id, n);
         if (st) st.steps = n;
         if (decision.meta) this.recordUsage(spec.name, task ? `task#${task.id}` : 'reply', tier, decision.meta);
-        const webTurns = decision.meta?.toolTurns || 0;
+        // Tool turns are web searches only for web-enabled agents without file tools (file tools also use turns).
+        const webTurns = spec.webSearch && !fileCall.files ? decision.meta?.toolTurns || 0 : 0;
         if (webTurns > 0) this.broadcast('chat', { sender: 'System', text: `🔎 ${spec.name} searched the web (${webTurns} tool call${webTurns > 1 ? 's' : ''})` });
 
         if (decision.error) {
@@ -1662,7 +1670,7 @@ export class OfficeRoom extends Room<OfficeState> {
             if (d.task.why) this.broadcast('chat', { sender: spec.name, text: `🧭 #${newId} -> ${this.agentSpecs.get(assignee)!.name}: ${d.task.why}` });
             await this.remember(id, `Delegated #${newId} "${d.task.title}" to ${this.agentSpecs.get(assignee)!.name}`, 'task_result', 0.8);
         } else if (d.action === 'complete') {
-            const web = d.meta?.toolTurns ? `🔎 Web-sourced (${d.meta.toolTurns} tool call${d.meta.toolTurns > 1 ? 's' : ''}); verify links.\n` : '';
+            const web = d.meta?.toolTurns && spec.webSearch ? `🔎 Web-sourced (${d.meta.toolTurns} tool call${d.meta.toolTurns > 1 ? 's' : ''}); verify links.\n` : '';
             const result = (web + String(d.message || d.thought || '')).slice(0, this.cfg.limits.maxResultChars);
             if (task) {
                 await this.saveDeliverables(task, d, web);
