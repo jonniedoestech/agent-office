@@ -476,7 +476,9 @@ function drawSeats(g: G): void {
 
 // ─── Entry point ───
 
-export function drawOffice(scene: Phaser.Scene): void {
+/** Draws the floor plan; returns the room-title texts so a level can rename its rooms. */
+export function drawOffice(scene: Phaser.Scene): Record<string, Phaser.GameObjects.Text> {
+    const roomTitles: Record<string, Phaser.GameObjects.Text> = {};
     const L = OFFICE_LAYOUT;
     const g = scene.add.graphics().setDepth(0);
 
@@ -511,7 +513,7 @@ export function drawOffice(scene: Phaser.Scene): void {
         if (room.id === 'bunks') { lx = (room.area.x + 3) * T; ly = (room.area.y + room.area.h - 1) * T + 3; } // clear of lockers and beds
         if (room.id === 'manager-room') { lx = room.area.x * T + 4; ly = (room.area.y + 2) * T + 2; }
         if (room.id === 'corridor') { lx = (room.area.x + 5) * T; ly = (room.area.y + 2) * T + 3; }
-        scene.add.text(lx, ly, text, {
+        roomTitles[room.id] = scene.add.text(lx, ly, text, {
             fontFamily: 'monospace', fontSize: '9px', fontStyle: 'bold', color: '#f2f5fa',
             backgroundColor: '#0f141ccc', padding: { x: 3, y: 1 }, resolution: 3,
         }).setDepth(2); // room titles stay above furniture labels
@@ -533,4 +535,5 @@ export function drawOffice(scene: Phaser.Scene): void {
         });
         t.setOrigin(0.5, onDoor ? 0 : 1).setDepth(1);
     }
+    return roomTitles;
 }

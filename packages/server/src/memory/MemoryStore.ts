@@ -346,6 +346,12 @@ export class MemoryStore {
         return this.db.all('SELECT * FROM tasks WHERE parent_id = ? ORDER BY id ASC', [parentId]);
     }
 
+    /** The raw database, for a level's workflow plugin tables. */
+    getDb(): Database {
+        if (!this.db) throw new Error('database not initialised');
+        return this.db;
+    }
+
     async close(): Promise<void> {
         if (this.db) await this.db.close();
     }

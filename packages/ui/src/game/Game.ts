@@ -49,6 +49,11 @@ interface CharView {
 
 let activeRoom: Colyseus.Room<OfficeState> | undefined;
 
+/** The level this page shows (always the building's active level). */
+export interface LevelInfo { id: string; name: string; goal: string; map?: { roomNames?: Record<string, string>; tint?: string; label?: string } | null; stages?: Array<{ id: string; label: string }> | null }
+let currentLevel: LevelInfo | null = null;
+export function getCurrentLevel(): LevelInfo | null { return currentLevel; }
+
 /**
  * Connection health for the banner: 'ok', 'failed' (could not join), 'disconnected' (server went away: the page
  * reloads itself when it is back) or 'outdated' (the running server is an older version than this page).
@@ -107,6 +112,8 @@ export class OfficeScene extends Phaser.Scene {
     private worldH = OFFICE_LAYOUT.height * OFFICE_LAYOUT.tile;
     private bedLayer?: Phaser.GameObjects.Graphics;
     private dimLayer?: Phaser.GameObjects.Graphics;
+    private roomTitles: Record<string, Phaser.GameObjects.Text> = {};
+    private tintLayer?: Phaser.GameObjects.Rectangle;
     /** Until the user zooms with the wheel, the zoom is fitted to the window so the whole office is centred. */
     private userZoomed = false;
     private heldMoveKeys: Set<'left' | 'right' | 'up' | 'down'> = new Set();
@@ -152,7 +159,7 @@ export class OfficeScene extends Phaser.Scene {
                 }
             }
 
-            drawOffice(this);
+            this.roomTitles = drawOffice(this);
             this.bedLayer = this.add.graphics().setDepth(0.5); // bunk beds, one per worker (count from the server)
             // Night lighting for the sleeping rooms: below the characters, so sleepers and their Zzz stay readable.
             this.dimLayer = this.add.graphics().setDepth(9).setAlpha(0);
@@ -318,10 +325,17 @@ export class OfficeScene extends Phaser.Scene {
             const wsEndpoint = resolveWsEndpoint();
             this.statusText.setText(`Colyseus Sync: Connecting to ${wsEndpoint}...`).setColor('#ffffaa');
             const client = new Colyseus.Client(wsEndpoint);
-            this.room = await client.joinOrCreate('office');
+            // Join the building's active level (each level is its own room with its own agents and data).
+            let level = 'office';
+            try {
+                const res = await fetch(`${serverHttpUrl()}/api/levels`, { cache: 'no-store' });
+                level = (await res.json()).active || 'office';
+            } catch { /* older server: default level */ }
+            this.room = await client.joinOrCreate('office', { level });
             // Version check: a current server answers with server-info right after the join.
             let gotInfo = false;
-            this.room.onMessage('server-info', (info: { protocol?: number }) => {
+            this.room.onMessage('server-info', (info: { protocol?: number; level?: LevelInfo }) => {
+                if (info?.level) { currentLevel = info.level; this.applyLevelMap(info.level); eventBus.dispatchEvent(new CustomEvent('level-info', { detail: info.level })); }
                 gotInfo = true;
                 if (info?.protocol !== OFFICE_PROTOCOL) setConnection({ state: 'outdated', detail: `server protocol ${info?.protocol ?? 'unknown'}, page ${OFFICE_PROTOCOL}` });
                 else if (connection.state !== 'outdated') setConnection({ state: 'ok' });
@@ -622,6 +636,17 @@ export class OfficeScene extends Phaser.Scene {
             const wsEndpoint = resolveWsEndpoint();
             this.statusText.setText(`Colyseus Sync: Failed (${wsEndpoint})`).setColor('#ffaaaa');
             setConnection({ state: 'failed', detail: `${wsEndpoint}: ${String((e as any)?.message || e).slice(0, 120)}` });
+        }
+    }
+
+    /** A level may rename rooms and tint the floor (config: map.roomNames, map.tint). */
+    private applyLevelMap(level: LevelInfo) {
+        for (const [id, name] of Object.entries(level.map?.roomNames || {})) this.roomTitles[id]?.setText(name);
+        this.tintLayer?.destroy();
+        this.tintLayer = undefined;
+        const tint = level.map?.tint;
+        if (tint && /^#[0-9a-f]{6}$/i.test(tint)) {
+            this.tintLayer = this.add.rectangle(0, 0, this.worldW, this.worldH, Number.parseInt(tint.slice(1), 16), 0.08).setOrigin(0, 0).setDepth(0.6);
         }
     }
 
