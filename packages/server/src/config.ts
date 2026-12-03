@@ -16,6 +16,9 @@ export interface AgentSpec {
     reportsTo?: string;
     /** May use web search/fetch (and nothing else). */
     webSearch?: boolean;
+    fileAccess?: 'none' | 'read' | 'create';
+    docTypes?: string[];
+    whenToUse?: string;
     brief: string;
     x: number;
     y: number;

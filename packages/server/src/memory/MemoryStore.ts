@@ -25,10 +25,13 @@ export interface TaskRow {
     output_root: string | null;
     /** JSON list of files written for this task. */
     files: string | null;
+    /** The user's per-task file permissions (set in the Task Board only). */
+    allow_edits: number;
+    allow_deletes: number;
 }
 
 /** Columns updateTask may write (whitelist: never interpolate caller-supplied column names). */
-const TASK_UPDATABLE = ['title', 'assigned_to', 'status', 'tier', 'brief', 'clarify', 'parent_id', 'output_dir', 'output_root', 'files', 'result'] as const;
+const TASK_UPDATABLE = ['title', 'assigned_to', 'status', 'tier', 'brief', 'clarify', 'parent_id', 'output_dir', 'output_root', 'files', 'result', 'allow_edits', 'allow_deletes'] as const;
 export type TaskUpdate = Partial<Pick<TaskRow, typeof TASK_UPDATABLE[number]>>;
 
 export interface AgentProfile {
@@ -41,6 +44,12 @@ export interface AgentProfile {
     head?: boolean;
     reportsTo?: string;
     webSearch?: boolean;
+    /** none | read | create (read + create new files). Edits/deletes additionally need the user's per-task grant. */
+    fileAccess?: string;
+    /** Document types this agent produces, e.g. ["docx","pdf"]. */
+    docTypes?: string[];
+    /** One line for the manager: when to use this agent. */
+    whenToUse?: string;
     x: number;
     y: number;
 }
@@ -105,6 +114,13 @@ export class MemoryStore {
                 updated_at TEXT DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS file_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                at TEXT DEFAULT (datetime('now')),
+                agent_id TEXT, agent_name TEXT, task_id INTEGER,
+                action TEXT NOT NULL, path TEXT NOT NULL, result TEXT NOT NULL, detail TEXT
+            );
+
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -120,11 +136,15 @@ export class MemoryStore {
 
         // Migrations for databases created by the upstream version.
         for (const col of ['tier TEXT', 'model TEXT', 'result TEXT', 'created_by TEXT', 'steps INTEGER NOT NULL DEFAULT 0',
-            'brief TEXT', 'clarify TEXT', 'parent_id INTEGER', 'output_dir TEXT', 'output_root TEXT', 'files TEXT']) {
+            'brief TEXT', 'clarify TEXT', 'parent_id INTEGER', 'output_dir TEXT', 'output_root TEXT', 'files TEXT',
+            'allow_edits INTEGER NOT NULL DEFAULT 0', 'allow_deletes INTEGER NOT NULL DEFAULT 0']) {
             try { await this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col}`); } catch { /* exists */ }
         }
         try { await this.db.exec('ALTER TABLE memories ADD COLUMN embedding TEXT'); } catch { /* exists */ }
         try { await this.db.exec('ALTER TABLE agent_profiles ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0'); } catch { /* exists */ }
+        for (const col of ["file_access TEXT NOT NULL DEFAULT 'none'", 'doc_types TEXT', 'when_to_use TEXT']) {
+            try { await this.db.exec(`ALTER TABLE agent_profiles ADD COLUMN ${col}`); } catch { /* exists */ }
+        }
 
         console.log('[MemoryStore] SQLite initialized at', dbPath);
     }
@@ -248,8 +268,9 @@ export class MemoryStore {
         if (!this.db) return;
         for (const s of specs) {
             await this.db.run(
-                'INSERT OR IGNORE INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y, web_search) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y, s.webSearch ? 1 : 0]
+                'INSERT OR IGNORE INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y, web_search, file_access, doc_types, when_to_use) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y, s.webSearch ? 1 : 0,
+                    s.fileAccess || 'none', JSON.stringify(s.docTypes || []), s.whenToUse || null]
             );
         }
     }
@@ -260,17 +281,20 @@ export class MemoryStore {
         return rows.map((r: any) => ({
             id: r.id, name: r.name, role: r.role, brief: r.brief, tier: r.tier,
             manager: !!r.manager, head: !!r.head, reportsTo: r.reports_to || undefined, x: r.x, y: r.y, webSearch: !!r.web_search,
+            fileAccess: r.file_access || 'none', docTypes: (() => { try { return JSON.parse(r.doc_types || '[]'); } catch { return []; } })(), whenToUse: r.when_to_use || '',
         }));
     }
 
     async upsertAgent(s: AgentProfile): Promise<void> {
         if (!this.db) return;
         await this.db.run(
-            `INSERT INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y, web_search) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO agent_profiles (id, name, role, brief, tier, manager, head, reports_to, x, y, web_search, file_access, doc_types, when_to_use) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, role = excluded.role, brief = excluded.brief, tier = excluded.tier,
                manager = excluded.manager, head = excluded.head, reports_to = excluded.reports_to, x = excluded.x, y = excluded.y,
-               web_search = excluded.web_search, updated_at = datetime('now')`,
-            [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y, s.webSearch ? 1 : 0]
+               web_search = excluded.web_search, file_access = excluded.file_access, doc_types = excluded.doc_types,
+               when_to_use = excluded.when_to_use, updated_at = datetime('now')`,
+            [s.id, s.name, s.role, s.brief, s.tier, s.manager ? 1 : 0, s.head ? 1 : 0, s.reportsTo || null, s.x, s.y, s.webSearch ? 1 : 0,
+                s.fileAccess || 'none', JSON.stringify(s.docTypes || []), s.whenToUse || null]
         );
     }
 
@@ -290,6 +314,18 @@ export class MemoryStore {
         if (!this.db) return null;
         const row = await this.db.get('SELECT layout_json FROM office_layout WHERE name = ?', [name]);
         return row ? JSON.parse(row.layout_json) : null;
+    }
+
+    async addFileAudit(e: { agentId: string; agentName: string; taskId: number | null; action: string; path: string; result: string; detail: string }): Promise<number> {
+        if (!this.db) return -1;
+        const r = await this.db.run('INSERT INTO file_audit (agent_id, agent_name, task_id, action, path, result, detail) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [e.agentId, e.agentName, e.taskId, e.action, e.path, e.result, e.detail]);
+        return r.lastID || -1;
+    }
+
+    async recentFileAudit(limit = 200): Promise<any[]> {
+        if (!this.db) return [];
+        return this.db.all('SELECT * FROM file_audit ORDER BY id DESC LIMIT ?', [limit]);
     }
 
     async getSetting(key: string): Promise<string | undefined> {

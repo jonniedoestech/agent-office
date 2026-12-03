@@ -105,6 +105,9 @@ export class ClaudeCliAdapter implements InferenceAdapter {
 
         // Tools are off unless the caller opts into web-only tools for this call.
         const tools = request.webTools ? 'WebSearch,WebFetch' : '';
+        // Built-in tools: web only when asked. MCP tools: only the servers given for this call, only the named tools.
+        const allowed = [...(request.webTools ? ['WebSearch', 'WebFetch'] : []), ...(request.allowedMcpTools || [])];
+        const mcp = request.mcpServers && Object.keys(request.mcpServers).length ? ['--mcp-config', JSON.stringify({ mcpServers: request.mcpServers })] : [];
         const args = [
             ...this.binArgs,
             '-p',
@@ -112,7 +115,8 @@ export class ClaudeCliAdapter implements InferenceAdapter {
             '--output-format', 'json',
             '--system-prompt', system || 'You are a helpful assistant.',
             '--tools', tools,
-            ...(request.webTools ? ['--allowedTools', tools] : []),
+            ...(allowed.length ? ['--allowedTools', allowed.join(',')] : []),
+            ...mcp,
             '--setting-sources', '',
             '--strict-mcp-config',
             '--no-session-persistence',
@@ -161,7 +165,8 @@ export class ClaudeCliAdapter implements InferenceAdapter {
             const child = spawn(this.bin, args, {
                 // Neutral cwd: the CLI always adds cwd/OS/git info to the prompt; keep project paths out of it.
                 cwd: ClaudeCliAdapter.neutralDir(),
-                env: ClaudeCliAdapter.cleanEnv(),
+                // Pages of file text (~15k tokens) must fit in one MCP result.
+                env: { ...ClaudeCliAdapter.cleanEnv(), MAX_MCP_OUTPUT_TOKENS: '50000' },
                 stdio: ['pipe', 'pipe', 'pipe'],
                 windowsHide: true,
             });

@@ -7,6 +7,9 @@ import { TaskRow, AgentProfile } from '../memory/MemoryStore';
 import { ToolExecutor } from '../tools/ToolExecutor';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
+import { FileGuard, FileRoot, FileGrant, AgentFileLevel } from '../files/FileGuard';
+import { runFileTool, toolsFor } from '../files/fileTools';
 import { TaskBrief, renderBrief, sanitizeFileName, taskFolderName, slugify, resolveInside, writeDeliverables, listOutputFiles, resolveOpenTarget, openPath, isSafeToOpen, README_NAME } from '../outputs';
 import { MemoryStore } from '../memory/MemoryStore';
 
@@ -77,6 +80,10 @@ export class OfficeRoom extends Room<OfficeState> {
     /** Output settings (SQLite 'settings'): where task folders go and whether to open results automatically. */
     private outputSettings = { outputRoot: '', autoOpen: true };
     private lastOpenAt = 0;
+    /** File access (Part A): the guard, extra shared folders from Settings, and live per-call tokens. */
+    private fileGuard!: FileGuard;
+    private extraRoots: FileRoot[] = [];
+    private fileTokens: Map<string, { agentId: string; taskId: number | null; expires: number }> = new Map();
     /** Set when the roster could not be loaded or an agent could not be started; shown in the UI banner. */
     private rosterError = '';
     private readonly startedAt = new Date().toISOString();
@@ -138,6 +145,7 @@ export class OfficeRoom extends Room<OfficeState> {
         this.outputSettings.outputRoot = (await this.memoryStore.getSetting('outputRoot')) || this.defaultOutputRoot();
         this.outputSettings.autoOpen = (await this.memoryStore.getSetting('autoOpen')) !== 'false';
         console.log(`[Outputs] root=${this.outputSettings.outputRoot} autoOpen=${this.outputSettings.autoOpen}`);
+        await this.initFileGuard();
 
         const config: OfficeConfig = {
             name: options.name || 'Startup HQ',
@@ -225,18 +233,29 @@ export class OfficeRoom extends Room<OfficeState> {
             if (!title) return;
             const requestedAgent = message?.agentId && this.coreAgents.has(message.agentId) ? String(message.agentId) : null;
             const requestedTier = isTier(message?.tier) ? message.tier : null;
+            const grants = { allow_edits: message?.allowEdits ? 1 : 0, allow_deletes: message?.allowDeletes ? 1 : 0 };
             const head = this.headId();
             if (!requestedAgent || requestedAgent === head) {
-                await this.openClarification(title, requestedAgent, requestedTier);
+                await this.openClarification(title, requestedAgent, requestedTier, grants);
                 return;
             }
             const tier = classifyTaskTier(this.cfg, title, requestedTier);
             console.log(`[TaskBoard] "${title}" -> ${requestedAgent} (tier ${tier}, direct: no clarification gate)`);
-            await this.createAndAssignTask(title, requestedAgent, tier, null, { brief: this.basicBrief(title) });
+            const id = await this.createAndAssignTask(title, requestedAgent, tier, null, { brief: this.basicBrief(title) });
+            if (grants.allow_edits || grants.allow_deletes) await this.memoryStore.updateTask(id, grants);
         });
 
         // ─── Output settings and opening results (Feature 5) ───
         this.onMessage('settings-get', (client) => client.send('settings', this.settingsPayload()));
+        this.onMessage('file-audit-get', async (client) => client.send('file-audit', await this.memoryStore.recentFileAudit(300)));
+        // The user's per-task file permissions. Only the UI sends this; agents have no way to send messages here.
+        this.onMessage('task-permissions', async (_client, message) => {
+            const task = await this.memoryStore.getTask(Number(message?.taskId));
+            if (!task || task.parent_id || ['completed', 'blocked'].includes(task.status)) return;
+            await this.memoryStore.updateTask(task.id, { allow_edits: message?.allowEdits ? 1 : 0, allow_deletes: message?.allowDeletes ? 1 : 0 });
+            this.broadcast('task-update', { id: task.id, task: task.title, status: task.status, allowEdits: !!message?.allowEdits, allowDeletes: !!message?.allowDeletes });
+            this.broadcast('chat', { sender: 'System', text: `🔐 #${task.id}: edits ${message?.allowEdits ? 'allowed' : 'not allowed'}, deletes ${message?.allowDeletes ? 'allowed' : 'not allowed'} (set by you)` });
+        });
         this.onMessage('settings-save', async (client, message) => {
             try {
                 if (message?.outputRoot !== undefined) {
@@ -248,6 +267,7 @@ export class OfficeRoom extends Room<OfficeState> {
                     this.outputSettings.outputRoot = abs;
                     await this.memoryStore.setSetting('outputRoot', abs);
                 }
+                if (message?.fileRoots !== undefined) await this.saveFileRoots(message.fileRoots);
                 if (message?.autoOpen !== undefined) {
                     this.outputSettings.autoOpen = !!message.autoOpen;
                     await this.memoryStore.setSetting('autoOpen', String(this.outputSettings.autoOpen));
@@ -353,6 +373,101 @@ export class OfficeRoom extends Room<OfficeState> {
         this.setSimulationInterval((delta) => this.update(delta), 100);
     }
 
+    // ─── FILE ACCESS (Part A): every rule lives in FileGuard; this wires it to agents, tasks, settings and the UI ───
+
+    private repoRoot(): string { return path.resolve(path.dirname(this.cfg.path), '..'); }
+    defaultWorkspace(): string { return path.join(this.repoRoot(), 'workspace'); }
+    private dataDir(): string { return path.dirname(path.resolve(process.env.MEMORY_DB_PATH || './data/office-memory.db')); }
+
+    private async initFileGuard() {
+        const ws = this.defaultWorkspace();
+        await fs.promises.mkdir(ws, { recursive: true });
+        try { this.extraRoots = JSON.parse((await this.memoryStore.getSetting('fileRoots')) || '[]'); } catch { this.extraRoots = []; }
+        this.fileGuard = new FileGuard({
+            roots: [{ path: ws, mode: 'rw', label: 'workspace' }, ...this.extraRoots],
+            protectedDirs: [{ dir: this.repoRoot(), except: [ws] }, { dir: this.dataDir() }, { dir: path.dirname(this.cfg.path) }],
+            safetyDir: path.join(this.dataDir(), 'file-safety'),
+            audit: (e) => void this.recordFileAudit(e),
+        });
+        console.log(`[Files] shared folders: ${this.fileGuard.getRoots().map(r => `${r.path} (${r.mode})`).join(', ')}`);
+    }
+
+    private async recordFileAudit(e: { agentId: string; agentName: string; taskId: number | null; action: string; path: string; result: string; detail: string }) {
+        const id = await this.memoryStore.addFileAudit(e);
+        this.broadcast('file-activity', { id, at: new Date().toISOString(), ...e });
+        if (e.result === 'blocked') this.broadcast('chat', { sender: 'System', text: `🚫 Blocked ${e.agentName}: ${e.action} ${e.path} (${e.detail})` });
+        console.log(`[Files] ${e.agentName} #${e.taskId ?? '-'} ${e.action} ${e.path} -> ${e.result}${e.detail ? ` (${e.detail})` : ''}`);
+    }
+
+    /** Rights for one request: agent level (editor) x the user's grants on the root task. Recomputed every time. */
+    private async fileGrantFor(agentId: string, taskId: number | null): Promise<FileGrant> {
+        const spec = this.agentSpecs.get(agentId);
+        let level: AgentFileLevel = (spec?.fileAccess as AgentFileLevel) || 'none';
+        let allowEdits = false, allowDeletes = false;
+        if (taskId !== null) {
+            const t = await this.memoryStore.getTask(taskId);
+            const root = t?.parent_id ? await this.memoryStore.getTask(t.parent_id) : t;
+            allowEdits = !!root?.allow_edits; allowDeletes = !!root?.allow_deletes;
+        } else if (level === 'create') level = 'read'; // replies without a task may only read
+        return { agentId, agentName: spec?.name || agentId, taskId, level, allowEdits, allowDeletes };
+    }
+
+    /** Called by the HTTP endpoint for the MCP bridge. Unknown or expired tokens are refused. */
+    async handleFileTool(token: string, tool: string, args: any) {
+        const entry = token ? this.fileTokens.get(token) : undefined;
+        if (!entry || entry.expires < Date.now()) return { ok: false, text: 'BLOCKED: invalid or expired file-tool token' };
+        const grant = await this.fileGrantFor(entry.agentId, entry.taskId);
+        return runFileTool(this.fileGuard, grant, tool, args, this.extractText);
+    }
+
+    /** Hook for Word/Excel/PowerPoint text extraction (set up with document support). */
+    private extractText?: (file: string) => Promise<string | null>;
+
+    /** Per-call MCP config for an agent that has file access; the token dies when the call ends. */
+    private async fileToolsFor(agentId: string, taskId: number | null) {
+        const grant = await this.fileGrantFor(agentId, taskId);
+        const tools = toolsFor(grant);
+        if (!tools.length) return { token: '', files: undefined };
+        const token = crypto.randomBytes(32).toString('hex');
+        this.fileTokens.set(token, { agentId, taskId, expires: Date.now() + this.cfg.limits.callTimeoutMs + 60_000 });
+        const files = {
+            mcpServers: {
+                office_files: {
+                    command: process.execPath,
+                    args: [path.join(__dirname, '..', 'files', 'mcp-bridge.js')],
+                    env: { OFFICE_FILES_URL: `http://127.0.0.1:${process.env.PORT || 3000}/internal/files`, OFFICE_FILES_TOKEN: token, OFFICE_FILES_TOOLS: tools.join(',') },
+                },
+            },
+            tools,
+            folders: this.fileGuard.getRoots().map(r => `${r.path} (${r.mode === 'rw' ? 'read-write' : 'read-only'})`),
+        };
+        return { token, files };
+    }
+
+    private filesSettingsPayload() {
+        return { defaultWorkspace: this.defaultWorkspace(), fileRoots: this.extraRoots };
+    }
+
+    /** Settings: extra shared folders. Must be existing local folders that are not themselves protected. */
+    private async saveFileRoots(list: unknown) {
+        const roots: FileRoot[] = [];
+        for (const item of (Array.isArray(list) ? list : []).slice(0, 50)) {
+            const raw = String((item as any)?.path ?? '').trim();
+            const mode = (item as any)?.mode === 'rw' ? 'rw' : 'ro';
+            if (!raw) continue;
+            if (/^[\\/]{2}/.test(raw) || !path.isAbsolute(raw) || raw.includes('\0')) throw new Error(`"${raw}": use a full local path like C:\\Users\\you\\Documents\\Reports`);
+            const real = await fs.promises.realpath(raw).catch(() => '');
+            if (!real || !(await fs.promises.stat(real)).isDirectory()) throw new Error(`"${raw}" is not an existing folder`);
+            const why = this.fileGuard.blockedReason(real);
+            if (why) throw new Error(`"${raw}" cannot be shared: ${why}`);
+            roots.push({ path: real, mode });
+        }
+        this.extraRoots = roots;
+        await this.memoryStore.setSetting('fileRoots', JSON.stringify(roots));
+        this.fileGuard.setRoots([{ path: this.defaultWorkspace(), mode: 'rw', label: 'workspace' }, ...roots]);
+        this.refreshPrompts();
+    }
+
     // ─── ROSTER (agents editable from the UI, persisted in agent_profiles) ───
 
     private serverInfo() {
@@ -397,6 +512,8 @@ export class OfficeRoom extends Room<OfficeState> {
         return {
             id: p.id, name: p.name, role: p.role, brief: p.brief, tier,
             manager: !!p.manager || !!p.head, head: !!p.head, reportsTo: p.reportsTo, x: p.x, y: p.y, webSearch: !!p.webSearch,
+            fileAccess: (['none', 'read', 'create'].includes(String(p.fileAccess)) ? p.fileAccess : 'none') as AgentSpec['fileAccess'],
+            docTypes: p.docTypes || [], whenToUse: p.whenToUse || '',
         };
     }
 
@@ -489,6 +606,9 @@ export class OfficeRoom extends Room<OfficeState> {
             tier: isTier(msg.tier) ? msg.tier : prev?.tier || 'haiku',
             manager: prev?.manager, head: prev?.head, reportsTo, x: pos.x, y: pos.y,
             webSearch: msg.webSearch === undefined ? !!prev?.webSearch : !!msg.webSearch,
+            fileAccess: ['none', 'read', 'create'].includes(msg.fileAccess) ? msg.fileAccess : prev?.fileAccess || 'none',
+            docTypes: Array.isArray(msg.docTypes) ? msg.docTypes.map((d: unknown) => String(d).toLowerCase()).filter((d: string) => /^[a-z]{2,5}$/.test(d)).slice(0, 12) : prev?.docTypes || [],
+            whenToUse: msg.whenToUse === undefined ? prev?.whenToUse || '' : clean(msg.whenToUse, 160),
         };
         await this.memoryStore.upsertAgent(profile);
         const spec = this.toSpec(profile);
@@ -511,6 +631,7 @@ export class OfficeRoom extends Room<OfficeState> {
         return [...this.agentSpecs.values()].map(s => ({
             id: s.id, name: s.name, role: s.role, tier: s.tier, brief: s.brief,
             reportsTo: s.reportsTo || null, head: !!s.head, manager: !!s.manager, webSearch: !!s.webSearch,
+            fileAccess: s.fileAccess || 'none', docTypes: s.docTypes || [], whenToUse: s.whenToUse || '',
         }));
     }
 
@@ -1033,11 +1154,12 @@ export class OfficeRoom extends Room<OfficeState> {
     }
 
     /** Record the request at the gate (visible on the Task Board) and run the check unless the office is paused. */
-    private async openClarification(title: string, requestedAgent: string | null, requestedTier: Tier | null) {
+    private async openClarification(title: string, requestedAgent: string | null, requestedTier: Tier | null, grants = { allow_edits: 0, allow_deletes: 0 }) {
         const head = this.headId();
         const clarify = { questions: [], draft: null, requestedAgent, requestedTier, pendingCheck: true };
         const id = await this.memoryStore.createTask(title, head || null, requestedTier || this.cfg.routing.defaultTaskTier, null,
             { status: 'clarifying', clarify: JSON.stringify(clarify) });
+        if (grants.allow_edits || grants.allow_deletes) await this.memoryStore.updateTask(id, grants);
         this.broadcast('task-update', { id, agentId: head, agentName: head ? this.agentSpecs.get(head)?.name : '', task: title, status: 'clarifying' });
         if (this.paused) {
             this.broadcast('chat', { sender: 'System', text: `📝 #${id} "${title}" saved. The Manager will review it when the office resumes.` });
@@ -1284,6 +1406,7 @@ export class OfficeRoom extends Room<OfficeState> {
         const recent = await this.memoryStore.loadRecentMemories(id, L.keepRecentMemories);
         const teammates = [...this.agentSpecs.values()].filter(s => s.id !== id).map(s => ({ name: s.name, role: s.role, distance: 0 }));
         if (st) { st.model = model; st.action = 'think'; } // 💭 emote while thinking; no text bubble
+        const fileCall = await this.fileToolsFor(id, task ? task.id : null);
 
         const decision = await agent.think({
             time: this.state.officeTime,
@@ -1302,7 +1425,9 @@ export class OfficeRoom extends Room<OfficeState> {
             maxBudgetUsd: spec.webSearch ? W.maxBudgetUsdPerCall : undefined,
             canCallMeeting: !!spec.head && !this.meetingActive,
             deliverFiles: !!task,
+            files: fileCall.files,
         });
+        if (fileCall.token) this.fileTokens.delete(fileCall.token); // the token dies with the call
 
         if (decision.errorKind === 'usage_limit') {
             // Nothing reached Claude: give back the messages and the task step, then pause (no retry loop).
@@ -1348,7 +1473,7 @@ export class OfficeRoom extends Room<OfficeState> {
     }
 
     private settingsPayload() {
-        return { ...this.outputSettings, defaultOutputRoot: this.defaultOutputRoot() };
+        return { ...this.outputSettings, defaultOutputRoot: this.defaultOutputRoot(), ...this.filesSettingsPayload() };
     }
 
     /** The root task's folder `<outputRoot>/YYYY-MM-DD_HHMM_<slug>/`, created once and recorded on the task. */

@@ -57,3 +57,5 @@ docs/build/
 # Temp / debug files
 *.tmp
 *.bakoutputs/
+packages/server/.test-files/
+workspace/
