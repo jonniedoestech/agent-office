@@ -291,6 +291,22 @@ describe('retry fix', () => {
         expect(s.leads.find((l: any) => l.name === 'Kopi Corner').leeNotes).toMatch(/Placeholder list/);
     });
 
+    test('the report also lists leads Mr Lee did not approve, with his reason (found in the real run)', async () => {
+        const BAD = { ...KOPI, name: 'Bad Cafe', phone: '', email: 'hi@badcafe.sg', sources: ['https://maps.example/bad'], evidence: [{ fact: 'Sells coffee', source: 'https://maps.example/bad' }] };
+        const h = await harness({ ...pipelineReplies,
+            scout: () => ({ leads: [KOPI, BAD] }),                              // Bad Cafe gets the higher id, so it is built first
+            leeReview: p => (/Bad Cafe/.test(p) ? { approve: false, issues: ['Opening hours are not in the recorded facts -> remove them'] } : { approve: true, issues: [], notesForJon: 'ok' }),
+            fix: () => ({ files: [] }) });
+        await h.send('goal-start', { target: 1 });
+        await h.until(40);
+        const s = await h.snap();
+        expect(s.goal.status).toBe('done');
+        expect(s.leads.find((l: any) => l.name === 'Bad Cafe').stage).toBe('needs_changes');
+        const report = fs.readFileSync(s.goal.reportFile, 'utf8');
+        expect(report).toMatch(/## Not approved by Mr Lee[\s\S]*Bad Cafe: Not approved after fixes/);
+        expect(report).toMatch(/Kopi Corner: email draft/);
+    });
+
     test('during a goal, older B2B/industrial candidates already in the pipeline are skipped, not built', async () => {
         const h = await harness(pipelineReplies);
         await h.db.run("INSERT INTO leads (name, category, area, website, sources, evidence, stage, worth_pass, worth_score, priority) VALUES (?, ?, ?, '', ?, '[]', 'qualified', 1, 0.9, 2.9)",

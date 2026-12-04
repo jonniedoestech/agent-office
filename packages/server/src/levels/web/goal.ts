@@ -48,6 +48,8 @@ export interface Goal {
     completed: number[];
     /** Leads this goal's searches added. */
     examined: number[];
+    /** Every lead the pipeline worked on during the goal (incl. candidates that were waiting before it started). */
+    touched?: number[];
     searches: string[];
     usageUsd: number;
     calls: number;
@@ -178,21 +180,24 @@ export function avoidReason(c: { name: string; category?: string }, gc: GoalConf
 export function newGoal(id: number, target: number, focus: string, gc: GoalConfig, origin: Goal['origin'], taskId: number | null, baseline: number[]): Goal {
     return {
         id, status: 'running', target, focus, limits: { ...gc.limits }, origin, taskId,
-        startedAt: new Date().toISOString(), endedAt: null, baseline, completed: [], examined: [], searches: [],
+        startedAt: new Date().toISOString(), endedAt: null, baseline, completed: [], examined: [], touched: [], searches: [],
         usageUsd: 0, calls: 0, now: 'Starting', pause: null, endReason: null, reportFile: null,
     };
 }
 
-export interface ReportLead { id: number; name: string; stage: string; folder: string; channel?: string | null; skipReason?: string | null; error?: string | null; placeholders?: number }
+export interface ReportLead { id: number; name: string; stage: string; folder: string; channel?: string | null; skipReason?: string | null; error?: string | null; placeholders?: number; note?: string | null }
 
 /** The final report, in plain words: what completed and where, what was skipped and why, what Jon still does by hand. */
 export function goalReport(g: Goal, leads: ReportLead[]): { markdown: string; summary: string } {
     const byId = new Map(leads.map(l => [l.id, l]));
     const done = g.completed.map(id => byId.get(id)).filter(Boolean) as ReportLead[];
     const examined = g.examined.map(id => byId.get(id)).filter(Boolean) as ReportLead[];
-    const skipped = examined.filter(l => l.stage === 'skipped');
-    const errored = examined.filter(l => l.stage === 'error');
-    const open = examined.filter(l => !g.completed.includes(l.id) && !['skipped', 'error', 'awaiting_review', 'sent'].includes(l.stage));
+    // Report every lead the goal found OR worked on, so nothing it spent effort on is left out.
+    const worked = [...new Set([...g.examined, ...(g.touched || [])])].map(id => byId.get(id)).filter(Boolean) as ReportLead[];
+    const skipped = worked.filter(l => l.stage === 'skipped');
+    const errored = worked.filter(l => l.stage === 'error');
+    const rejected = worked.filter(l => l.stage === 'needs_changes' && !g.completed.includes(l.id));
+    const open = worked.filter(l => !g.completed.includes(l.id) && !['skipped', 'error', 'awaiting_review', 'sent', 'needs_changes'].includes(l.stage));
     const headline = g.status === 'done'
         ? `Goal reached: ${done.length} of ${g.target} pipelines completed.`
         : g.status === 'stopped'
@@ -203,7 +208,7 @@ export function goalReport(g: Goal, leads: ReportLead[]): { markdown: string; su
 ${headline}
 - Focus: ${g.focus || 'none (customer-facing categories across neighbourhoods)'}
 - Searches run (${g.searches.length}): ${g.searches.map(s => `"${s}"`).join(', ') || 'none'}
-- Leads examined: ${examined.length}; estimated usage: $${g.usageUsd.toFixed(2)} over ${g.calls} calls
+- Leads found by this goal: ${examined.length}; leads worked on: ${worked.length}; estimated usage: $${g.usageUsd.toFixed(2)} over ${g.calls} calls
 - Started ${g.startedAt}${g.endedAt ? `, ended ${g.endedAt}` : ''}
 
 ## Completed (ready for your review)
@@ -211,10 +216,10 @@ ${done.map(l => `- #${l.id} ${l.name}: ${l.channel === 'email' ? 'email draft' :
 
 ## Skipped
 ${skipped.map(l => `- #${l.id} ${l.name}: ${l.skipReason || 'skipped'}`).join('\n') || '- None.'}
-${errored.length ? `\n## Stopped by errors\n${errored.map(l => `- #${l.id} ${l.name}: ${l.error || 'error'}`).join('\n')}\n` : ''}${open.length ? `\n## Still in progress (not counted)\n${open.map(l => `- #${l.id} ${l.name}: ${l.stage}`).join('\n')}\n` : ''}
+${rejected.length ? `\n## Not approved by Mr Lee (needs changes, not counted)\n${rejected.map(l => `- #${l.id} ${l.name}: ${l.note || 'not approved after the fix rounds'}; folder: ${l.folder}`).join('\n')}\n` : ''}${errored.length ? `\n## Stopped by errors\n${errored.map(l => `- #${l.id} ${l.name}: ${l.error || 'error'}`).join('\n')}\n` : ''}${open.length ? `\n## Still in progress (not counted)\n${open.map(l => `- #${l.id} ${l.name}: ${l.stage}`).join('\n')}\n` : ''}
 ## What is left for you
 - Open each completed lead's README.md, fill in the placeholders and check the facts against the sources.
-- Nothing has been sent, published or dialled: send the email draft or make the call yourself, then mark it Sent on the board.
+${rejected.length ? '- Leads Mr Lee did not approve: read his reason, then press Needs changes with your notes on the board to rebuild them, or Skip them.\n' : ''}- Nothing has been sent, published or dialled: send the email draft or make the call yourself, then mark it Sent on the board.
 ${skipped.some(l => /could not be checked/i.test(l.skipReason || '')) ? '- Some websites could not be loaded by the checker: look at them yourself, then press Retry on the board.\n' : ''}${g.status === 'limit' ? '- To keep going, press Continue on the lead board (the limits are extended once more) or start a new goal.\n' : ''}`;
     const summary = `${headline}${done.length ? ` Ready: ${done.map(l => `#${l.id} ${l.name}`).join(', ')}.` : ''}${skipped.length ? ` Skipped ${skipped.length}.` : ''} Estimated usage $${g.usageUsd.toFixed(2)}.`;
     return { markdown: md, summary };

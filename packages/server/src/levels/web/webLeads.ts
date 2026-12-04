@@ -553,12 +553,18 @@ JSON: {"query":"a short search such as 'florists in Joo Chiat'"}`);
 
     async function finishGoal(status: GoalStatus, reason: string) {
         const leads = await store.all();
+        // Mr Lee's reason for leads he did not approve (kept in the lead's history)
+        const notes = new Map<number, string>();
+        for (const l of leads.filter(x => x.stage === 'needs_changes')) {
+            const ev = (await store.events(l.id) as any[]).filter(e => e.stage === 'needs_changes').pop();
+            if (ev?.detail) notes.set(l.id, String(ev.detail).slice(0, 240));
+        }
         const rep = await withGoal(g => {
             if (g.status !== 'running') return null;
             g.status = status; g.endedAt = new Date().toISOString(); g.endReason = reason; g.pause = null;
             g.now = status === 'done' ? 'Goal reached' : status === 'stopped' ? 'Stopped by you' : 'Stopped at a limit';
             const r = goalReport(g, leads.map(l => ({ id: l.id, name: l.name, stage: l.stage, folder: folderOf(l), channel: l.outreach?.channel || null,
-                skipReason: l.skip_reason, error: l.error, placeholders: (l.review?.placeholders || []).length })));
+                skipReason: l.skip_reason, error: l.error, placeholders: (l.review?.placeholders || []).length, note: notes.get(l.id) || null })));
             const f = resolveInside(svc.outputRoot(), 'goals', `goal-${g.id}-report.md`);
             if (f) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, r.markdown); g.reportFile = f; }
             return r;
@@ -667,6 +673,7 @@ JSON: {"query":"a short search such as 'florists in Joo Chiat'"}`);
         if (goalOn && await maybePlanSearch(leads)) return sync();
         const step = async (l: Lead, stage: Stage, fn: (l: Lead) => Promise<void>, now: string) => {
             await setNow(now);
+            if (goalOn && !(goalCache!.touched || []).includes(l.id)) await withGoal(gg => { gg.touched = [...(gg.touched || []), l.id]; });
             try { await fn(l); } catch (e: any) { if (e?.soft && goalRunning()) await notePause(softReason(e)); await fail(l, e, stage); }
             await sync();
         };
