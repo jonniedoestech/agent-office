@@ -67,6 +67,26 @@ describe('calibration', () => {
         expect(h.svc.status().calibration.needsCheck).toBe(true);
     });
 
+    test('week size from both windows rising together (any use of the account), before the office alone moves the week', () => {
+        const R = (at: number, five: number, week: number) => ({ at, source: 'cli' as const, fiveHour: { util: five, resetsAt: 4 * HOUR }, sevenDay: { util: week, resetsAt: 5 * DAY } });
+        let cal = observe(EMPTY_CAL, R(0, 0.20, 0.50), 0);
+        cal = observe(cal, R(HOUR, 0.24, 0.50), 0.20);                     // office: $0.05 per 5-hour %
+        expect(cal.usdPerPctWeek).toBeNull();
+        let d = decide(DEFAULT_GOV, cal, [], 2 * HOUR, 'work');
+        expect(d.weeklyBudgetUsd).toBeCloseTo(0.05 * 60 * 0.95);            // not measured: cautious minimum
+        cal = observe(cal, R(2 * HOUR, 0.40, 0.52), 0.30);                  // Jon's own use: 5-hour +20, week +2
+        expect(cal.weekPerSessionRatio).toBeCloseTo(10);                    // 20 / 2, whoever used Claude
+        expect(cal.usdPerPctWeek).toBeCloseTo(0.15);                        // office $0.30 / 2: too low, Jon's use counted as the office's
+        const viaRatio = cal.usdPerPctSession! * 10;
+        expect(viaRatio).toBeGreaterThan(0.15);
+        d = decide(DEFAULT_GOV, cal, [], 2 * HOUR, 'work');
+        expect(d.weeklyBudgetUsd).toBeCloseTo(viaRatio * 60 * 0.95);        // the better (larger) safe estimate wins
+        // A 5-hour reset in between gives no ratio sample.
+        let c2 = observe(EMPTY_CAL, R(0, 0.80, 0.50), 0);
+        c2 = observe(c2, { ...R(HOUR, 0.30, 0.53), fiveHour: { util: 0.30, resetsAt: 9 * HOUR } }, 0);
+        expect(c2.samplesRatio || []).toHaveLength(0);
+    });
+
     test('manual fallback: typing the % from Claude\'s usage settings calibrates too', async () => {
         const h = await service(MON_0900_SGT);
         await h.svc.manualReading(20, 30);

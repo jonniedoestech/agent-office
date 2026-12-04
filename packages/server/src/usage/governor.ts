@@ -118,6 +118,10 @@ export function estimate(samples: number[], keep = 9): number | null {
 export interface Calibration {
     usdPerPctSession: number | null;
     usdPerPctWeek: number | null;
+    /** How many 5-hour % one week % is worth, learnt from both windows rising together (any use of the account). */
+    weekPerSessionRatio?: number | null;
+    samplesRatio?: number[];
+    anchorBoth?: { five: number; week: number; fiveReset: number | null; weekReset: number | null; at: number } | null;
     samplesSession: number[];
     samplesWeek: number[];
     anchorSession: Anchor | null;
@@ -141,10 +145,40 @@ export function observe(cal: Calibration, r: Reading, cumCost: number): Calibrat
         out.anchorWeek = s.anchor;
         if (s.sample !== null) { out.samplesWeek.push(s.sample); out.samplesWeek = out.samplesWeek.slice(-20); }
     }
+    if (r.fiveHour && r.sevenDay) {
+        // Both windows move with ALL use of the account (Jon's too), so their rise ratio is the size of a week %
+        // in 5-hour %: measured from any use, no need for the office to spend 2% of a week by itself.
+        const a = cal.anchorBoth, at = r.at;
+        const fresh = { five: r.fiveHour.util, week: r.sevenDay.util, fiveReset: r.fiveHour.resetsAt, weekReset: r.sevenDay.resetsAt, at };
+        const moved = (x: number | null, y: number | null) => !!(x && y && Math.abs(x - y) > 60_000);
+        if (!a || moved(a.fiveReset, fresh.fiveReset) || moved(a.weekReset, fresh.weekReset) || at - a.at > 5 * HOUR
+            || fresh.five < a.five - 1e-6 || fresh.week < a.week - 1e-6) out.anchorBoth = fresh;
+        else {
+            const riseWeek = (fresh.week - a.week) * 100, riseFive = (fresh.five - a.five) * 100;
+            if (riseWeek >= MIN_RISE_PCT - 1e-6 && riseFive >= MIN_RISE_PCT - 1e-6) {
+                out.samplesRatio = [...(cal.samplesRatio || []), riseFive / riseWeek].slice(-20);
+                out.anchorBoth = fresh;
+            } else out.anchorBoth = a;
+        }
+    }
+    out.weekPerSessionRatio = estimate(out.samplesRatio || []);
     out.usdPerPctSession = estimate(out.samplesSession);
     out.usdPerPctWeek = estimate(out.samplesWeek);
     if (out.usdPerPctSession || out.usdPerPctWeek) out.source = r.source === 'manual' && cal.source !== 'cli' ? 'manual' : (cal.source === 'none' ? r.source : cal.source);
     return out;
+}
+
+/**
+ * Notional USD per 1% of the week. Two estimates, both on the low (safe) side: the office's spend over a week rise
+ * (too low when Jon used Claude at the same time), and the 5-hour figure times how many 5-hour % one week % is worth
+ * (measured from both windows rising together, whoever used them). The larger of the two is the better one. Not
+ * measured yet: the 5-hour figure itself, since a week % is never smaller than a 5-hour % (cautious, possibly slow).
+ * Either way the account guards stop all thinking at (100 - margin)% of the real limits.
+ */
+export function weekUsdPerPct(cal: Calibration): number | null {
+    if (!cal.usdPerPctSession && !cal.usdPerPctWeek) return null;
+    const viaRatio = cal.usdPerPctSession ? cal.usdPerPctSession * Math.max(1, cal.weekPerSessionRatio || 1) : 0;
+    return Math.max(cal.usdPerPctWeek || 0, viaRatio);
 }
 
 // ─── Time helpers (local time = UTC + offset; Singapore has no daylight saving) ───
@@ -228,8 +262,7 @@ export function decide(cfg: GovConfig, cal: Calibration, events: SpendEvent[], n
     let sessionBudget: number, weeklyBudget: number;
     if (calibrated) {
         sessionBudget = cal.usdPerPctSession! * cfg.sessionSharePct;
-        // Weekly not measured yet: assume 1% of the week is no bigger than 1% of a session (safe, possibly slow).
-        weeklyBudget = (cal.usdPerPctWeek ?? cal.usdPerPctSession!) * cfg.weeklySharePct;
+        weeklyBudget = weekUsdPerPct(cal)! * cfg.weeklySharePct;
     } else {
         sessionBudget = cfg.uncalibratedHourlyUsd * 5;
         weeklyBudget = cfg.uncalibratedHourlyUsd * 168;

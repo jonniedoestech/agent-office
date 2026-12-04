@@ -4,7 +4,7 @@ import sqlite3 from 'sqlite3';
 import { open, Database } from 'sqlite';
 import {
     GovConfig, DEFAULT_GOV, normaliseConfig, Calibration, EMPTY_CAL, observe, Reading, SpendEvent, CallKind,
-    decide, Decision, hoursLeftAtPace,
+    decide, Decision, hoursLeftAtPace, weekUsdPerPct,
 } from './governor';
 
 /** Which allowance a call draws from, from its purpose label. */
@@ -128,14 +128,17 @@ export class UsageService {
         }
         const work = this.events.filter(e => e.kind === 'work' && !/^web:/.test(e.purpose)).slice(-50);
         const pct = (usd: number, perPct: number | null) => (perPct ? usd / perPct : null);
-        const nSess = this.cal.samplesSession.length, nWeek = this.cal.samplesWeek.length;
+        const nSess = this.cal.samplesSession.length, nWeek = this.cal.samplesWeek.length, nRatio = (this.cal.samplesRatio || []).length;
+        const weekPer = weekUsdPerPct(this.cal);
         return {
             config: this.cfg,
             calibrated: d.calibrated,
             calibration: {
                 source: this.cal.source, usdPerPctSession: this.cal.usdPerPctSession, usdPerPctWeek: this.cal.usdPerPctWeek,
-                samplesSession: nSess, samplesWeek: nWeek,
-                quality: !nSess ? 'none' : nSess < 3 || !nWeek ? 'provisional' : 'good',
+                samplesSession: nSess, samplesWeek: nWeek, samplesRatio: nRatio, weekPerSessionRatio: this.cal.weekPerSessionRatio ?? null,
+                usdPerPctWeekUsed: weekPer,
+                weekBasis: nWeek ? 'measured' : nRatio ? 'ratio' : nSess ? 'assumed' : 'none',
+                quality: !nSess ? 'none' : nSess < 3 || (!nWeek && !nRatio) ? 'provisional' : 'good',
                 lastReadingAt: r?.at ?? null, lastReadingSource: r?.source ?? null,
                 // Claude reports the windows with every call; ask Jon to check only when no reading came for a day.
                 needsCheck: !r || now - r.at > 24 * 3600_000,
@@ -143,10 +146,12 @@ export class UsageService {
             account: r ? {
                 fiveHourPct: r.fiveHour ? Math.round(r.fiveHour.util * 100) : null, fiveHourResetsAt: r.fiveHour?.resetsAt ?? null,
                 weekPct: r.sevenDay ? Math.round(r.sevenDay.util * 100) : null, weekResetsAt: r.sevenDay?.resetsAt ?? null, readingAt: r.at,
+                // A window whose reset time has passed since the reading: that figure is out of date (and ignored by the guards).
+                fiveHourReset: !!(r.fiveHour?.resetsAt && r.fiveHour.resetsAt <= now), weekReset: !!(r.sevenDay?.resetsAt && r.sevenDay.resetsAt <= now),
             } : null,
             office: {
                 lastHourUsd: d.spentLastHour, last5hUsd: d.spentLast5h, weekUsd: d.spentWeek,
-                last5hPct: pct(d.spentLast5h, this.cal.usdPerPctSession), weekPct: pct(d.spentWeek, this.cal.usdPerPctWeek ?? this.cal.usdPerPctSession),
+                last5hPct: pct(d.spentLast5h, this.cal.usdPerPctSession), weekPct: pct(d.spentWeek, weekPer),
                 sessionTargetPct: this.cfg.sessionSharePct, weeklyTargetPct: this.cfg.weeklySharePct,
                 byModel, byKind,
                 avgInTokensPerWorkCall: work.length ? Math.round(work.reduce((a, e) => a + e.inTok, 0) / work.length) : null,

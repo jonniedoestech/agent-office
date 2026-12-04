@@ -110,6 +110,7 @@ export function UsagePanel() {
         setRs(''); setRw('');
     };
 
+    const fmtPct = (p: number) => (p < 10 ? p.toFixed(1) : String(Math.round(p)));
     const g = gov;
     const acct = g?.account;
     const off = g?.office;
@@ -135,10 +136,14 @@ export function UsagePanel() {
 
                     <div style={h}>Your Claude account</div>
                     {acct ? (<>
-                        <div style={row}>5-hour window: <b>{acct.fiveHourPct ?? '?'}%</b>
-                            {acct.fiveHourResetsAt ? ` (resets ${when(acct.fiveHourResetsAt, false)})` : ''}</div>
-                        <div style={row}>Week: <b>{acct.weekPct ?? '?'}%</b>
-                            {acct.weekResetsAt ? ` (resets ${when(acct.weekResetsAt, true)})` : ''}</div>
+                        {acct.fiveHourReset
+                            ? <div style={row}>5-hour window: <b>reset</b> at {when(acct.fiveHourResetsAt, false)} (new figure after the next call)</div>
+                            : <div style={row}>5-hour window: <b>{acct.fiveHourPct ?? '?'}%</b>
+                                {acct.fiveHourResetsAt ? ` (resets ${when(acct.fiveHourResetsAt, false)})` : ''}</div>}
+                        {acct.weekReset
+                            ? <div style={row}>Week: <b>reset</b> at {when(acct.weekResetsAt, true)} (new figure after the next call)</div>
+                            : <div style={row}>Week: <b>{acct.weekPct ?? '?'}%</b>
+                                {acct.weekResetsAt ? ` (resets ${when(acct.weekResetsAt, true)})` : ''}</div>}
                         <div style={{ ...row, opacity: 0.7 }}>as reported by Claude {ago(acct.readingAt)} ago</div>
                     </>) : (
                         <div style={row}>No reading yet — it appears after the office's first Claude call.</div>
@@ -147,13 +152,13 @@ export function UsagePanel() {
                     <div style={h}>Office use</div>
                     <div style={row}>This 5-hour window:{' '}
                         {off.last5hPct != null
-                            ? <><b>{off.last5hPct}%</b> of window (target ≤ {off.sessionTargetPct}%)</>
+                            ? <><b>{fmtPct(off.last5hPct)}%</b> of window (target ≤ {off.sessionTargetPct}%)</>
                             : <>{off.last5hUsd.toFixed(2)} units (calibrating)</>}
                     </div>
                     {off.last5hPct != null && <Bar pct={off.last5hPct} target={off.sessionTargetPct} />}
                     <div style={row}>This week:{' '}
                         {off.weekPct != null
-                            ? <><b>{off.weekPct}%</b> of your week (target {off.weeklyTargetPct}%)</>
+                            ? <><b>{fmtPct(off.weekPct)}%</b> of your week (target {off.weeklyTargetPct}%)</>
                             : <>{off.weekUsd.toFixed(2)} units (calibrating)</>}
                     </div>
                     {off.weekPct != null && <Bar pct={off.weekPct} target={off.weeklyTargetPct} />}
@@ -177,9 +182,11 @@ export function UsagePanel() {
                     <div style={h}>Calibration</div>
                     <div style={row}>
                         {cal.quality === 'none' && "Not calibrated: running at a cautious fixed pace until Claude's readings come in (automatic) or you enter them below."}
-                        {cal.quality === 'provisional' && `Provisional (${Math.max(cal.samplesSession, cal.samplesWeek)} readings)`}
+                        {cal.quality === 'provisional' && `Provisional (${cal.samplesSession} five-hour reading${cal.samplesSession === 1 ? '' : 's'})`}
                         {cal.quality === 'good' && 'Good'}
                     </div>
+                    {cal.weekBasis === 'assumed' && <div style={{ ...row, color: '#f1c40f' }}>Week size not measured yet: assuming the cautious minimum, so the office runs slower than your weekly share until Claude's week figure moves by 2%.</div>}
+                    {cal.weekBasis === 'ratio' && <div style={row}>Week size: measured from how your two windows rise together.</div>}
                     {cal.source !== 'none' && <div style={row}>Source: {cal.source === 'cli' ? 'automatic from Claude' : 'entered by you'}</div>}
                     {cal.needsCheck && <div style={{ ...row, color: '#f1c40f' }}>Please check your Claude usage settings and enter the two numbers below.</div>}
                     <div style={{ ...row, display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
