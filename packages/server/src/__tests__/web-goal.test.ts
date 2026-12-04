@@ -280,6 +280,17 @@ describe('retry fix', () => {
         expect(lead.skipReason).toMatch(/already reasonably modern/);
     });
 
+    test('a QA remark about our own placeholder list does not block approval (found in the real run)', async () => {
+        const h = await harness({ ...pipelineReplies,
+            qa: () => ({ pass: false, issues: [{ severity: 'error', problem: 'The placeholder check is incomplete. It reports 9 intentional [[PLACEHOLDER]] markers but lists only 8.', fix: 'List all markers' }] }) });
+        await h.send('goal-start', { target: 1 });
+        await h.until(30);
+        const s = await h.snap();
+        expect(s.goal.status).toBe('done');
+        expect(h.calls.some(c => c.step === 'fix')).toBe(false);          // no fix round wasted on a report remark
+        expect(s.leads.find((l: any) => l.name === 'Kopi Corner').leeNotes).toMatch(/Placeholder list/);
+    });
+
     test('during a goal, older B2B/industrial candidates already in the pipeline are skipped, not built', async () => {
         const h = await harness(pipelineReplies);
         await h.db.run("INSERT INTO leads (name, category, area, website, sources, evidence, stage, worth_pass, worth_score, priority) VALUES (?, ?, ?, '', ?, '[]', 'qualified', 1, 0.9, 2.9)",

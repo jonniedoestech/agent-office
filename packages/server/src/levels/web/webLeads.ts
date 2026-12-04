@@ -327,8 +327,13 @@ JSON: {"files":[{"name":"index.html|styles.css|script.js","content":"full file"}
 Placeholders are allowed (Jon fills them in) but must be visible. Fail on invented details, failed automated checks, or clear design problems.
 JSON: {"pass":true,"issues":[{"severity":"error|warn","problem":"","fix":""}]}`)) || { pass: false, issues: [{ severity: 'error', problem: 'QA reviewer gave no answer', fix: 'review again' }] };
         svc.setActivity(role('QA Reviewer')!, '');
+        // Remarks about our own automated report/placeholder list are not problems in the page: they never block
+        // (they go to Jon's notes). Mr Lee's review already did this; the QA reviewer's issues now get the same rule.
+        const aboutReports = (s: string) => /placeholder (report|list|inventory|count|handoff|check)|automated (placeholder )?report|lists only|incomplete (list|inventory)|markers? (count|listed)/i.test(s);
+        const rexIssues = (Array.isArray(rex.issues) ? rex.issues : []).filter((i: any) => i?.severity !== 'warn').map((i: any) => `${i.problem} -> ${i.fix}`);
+        const rexAboutReports = rexIssues.filter((s: string) => aboutReports(s));
         const errors = [...q.checks.filter(c => !c.pass && c.severity === 'error').map(c => `${c.label}: ${c.detail}`),
-            ...(Array.isArray(rex.issues) ? rex.issues : []).filter((i: any) => i?.severity !== 'warn').map((i: any) => `${i.problem} -> ${i.fix}`)];
+            ...rexIssues.filter((s: string) => !aboutReports(s))];
         const reviewRec = { ...(l.review || {}), qaPass: q.pass, qa: q.checks, rex, placeholders, fps: q.fps };
         await store.update(l.id, { qa: { pass: q.pass, screenshots: q.screenshots }, review: reviewRec });
         if (errors.length && l.fix_rounds < fixLimit()) { await fix(l, errors, 'QA'); return; } // re-QA next tick
@@ -340,12 +345,11 @@ JSON: {"pass":true,"issues":[{"severity":"error|warn","problem":"","fix":""}]}`)
 Automated report:\n${qaSummary({ ...q, checks: q.checks.filter(c => c.id !== 'placeholders') })}\nQA reviewer: ${JSON.stringify(rex).slice(0, 2000)}\nVisible placeholders for Jon, complete list (${placeholders.length} distinct, ${markers.length} markers in the page incl. repeats): ${placeholders.join(', ') || 'none'}\nRecorded facts:\n${factsBlock(l)}\nindex.html:\n${html}
 JSON: {"approve":true,"issues":["clear issue -> fix"],"notesForJon":"one or two lines"}`)) || { approve: false, issues: ['no answer'] };
         svc.setActivity(lee!, '');
-        await store.update(l.id, { review: { ...reviewRec, lee: verdict } });
         const allLeeIssues: string[] = Array.isArray(verdict.issues) ? verdict.issues.map((x: unknown) => String(x)) : [];
         // Remarks about our own reports/lists are not problems in the page: they never block, they go to Jon's notes.
-        const aboutReports = (s: string) => /placeholder (report|list|inventory|count|handoff)|automated (placeholder )?report|lists only|incomplete (list|inventory)|markers? (count|listed)/i.test(s);
         const leeIssues = allLeeIssues.filter(i => !aboutReports(i));
-        if (allLeeIssues.length !== leeIssues.length) verdict.notesForJon = `${verdict.notesForJon || ''} (Placeholder list: ${placeholders.length} distinct, see README.)`.trim();
+        if (allLeeIssues.length !== leeIssues.length || rexAboutReports.length) verdict.notesForJon = `${verdict.notesForJon || ''} (Placeholder list: ${placeholders.length} distinct, see README.)`.trim();
+        await store.update(l.id, { review: { ...reviewRec, lee: verdict } }); // saved after the note is added
         const approved = !!verdict.approve || (leeIssues.length === 0 && allLeeIssues.length > 0);
         if (!approved && l.fix_rounds < fixLimit() + 1) { await fix(l, [...leeIssues, ...errors], 'Mr Lee'); return; }
         if (!approved || errors.length) {
