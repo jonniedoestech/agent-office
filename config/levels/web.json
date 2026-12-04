@@ -76,6 +76,7 @@
     "type": "web-leads",
     "area": "Singapore",
     "leadsPerSearch": 3,
+    "webCallTimeoutMs": 300000,
     "maxFixRounds": 1,
     "worthRubric": {
       "threshold": 0.55,

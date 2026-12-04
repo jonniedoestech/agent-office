@@ -633,7 +633,7 @@ export class OfficeRoom extends Room<OfficeState> {
     }
 
     /** One narrow, structured call for a workflow step. Same caps, budget, usage records and usage-limit pause as tasks. */
-    private async callAgentForWorkflow(agentId: string, req: { system: string; prompt: string; tier?: Tier; web?: boolean; purpose: string; maxBudgetUsd?: number }):
+    private async callAgentForWorkflow(agentId: string, req: { system: string; prompt: string; tier?: Tier; web?: boolean; purpose: string; maxBudgetUsd?: number; timeoutMs?: number }):
         Promise<{ ok: true; text: string; costUsd?: number } | { ok: false; error: string; usageLimit?: boolean }> {
         if (!this.isActiveLevel() || this.paused || this.officeAsleep) return { ok: false, error: 'level not active or office paused' };
         const spec = this.agentSpecs.get(agentId);
@@ -658,6 +658,7 @@ export class OfficeRoom extends Room<OfficeState> {
                 ],
                 webTools: !!req.web && !!spec.webSearch,
                 maxBudgetUsd: req.maxBudgetUsd,
+                timeoutMs: req.timeoutMs,
             });
             this.recordUsage(spec.name, req.purpose, tier, { model: res.model || model, costUsd: res.costUsd || 0, inTok: res.usage.prompt, outTok: res.usage.completion, toolTurns: res.toolTurns });
             this.countStep(agentId);

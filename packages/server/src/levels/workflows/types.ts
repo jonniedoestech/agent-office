@@ -15,7 +15,7 @@ export interface LevelServices {
     agents(): AgentSpec[];
     head(): AgentSpec | undefined;
     /** One narrow agent call: persona + instructions, JSON-shaped text back. Never retries; pauses the office on a usage limit. */
-    callAgent(agentId: string, req: { system: string; prompt: string; tier?: Tier; web?: boolean; purpose: string; maxBudgetUsd?: number }):
+    callAgent(agentId: string, req: { system: string; prompt: string; tier?: Tier; web?: boolean; purpose: string; maxBudgetUsd?: number; timeoutMs?: number }):
         Promise<{ ok: true; text: string; costUsd?: number } | { ok: false; error: string; usageLimit?: boolean }>;
     /** Why the level can or cannot run right now (so a plugin can say why it is idle instead of going quiet). */
     status(): {

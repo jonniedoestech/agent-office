@@ -77,7 +77,9 @@ export function createWebLeads(svc: LevelServices): WorkflowPlugin {
     }, null, 1);
     const ask = async (agentId: string | undefined, step: string, system: string, prompt: string, web = false) => {
         if (!agentId) throw new Error(`no agent for step ${step}`);
-        const r = await svc.callAgent(agentId, { system, prompt, tier: tier(step), web, purpose: `web:${step}` });
+        // Web research (search + fetch + sourced facts) can legitimately take longer than an ordinary call.
+        const timeoutMs = web ? Number((cfg as any).webCallTimeoutMs) || undefined : undefined;
+        const r = await svc.callAgent(agentId, { system, prompt, tier: tier(step), web, purpose: `web:${step}`, timeoutMs });
         if (!r.ok) {
             const e: any = new Error(r.error);
             // Only "the office cannot run right now" is postponed; real failures count as errors (no silent retry loop).

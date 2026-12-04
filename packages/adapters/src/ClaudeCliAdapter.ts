@@ -127,7 +127,7 @@ export class ClaudeCliAdapter implements InferenceAdapter {
         await this.acquire();
         const start = Date.now();
         try {
-            const raw = await this.run(args, stdin);
+            const raw = await this.run(args, stdin, request.timeoutMs);
             let json: any;
             try {
                 json = JSON.parse(raw);
@@ -159,7 +159,8 @@ export class ClaudeCliAdapter implements InferenceAdapter {
         }
     }
 
-    private run(args: string[], stdin: string): Promise<string> {
+    private run(args: string[], stdin: string, timeoutOverride?: number): Promise<string> {
+        const timeoutMs = Math.max(1000, timeoutOverride ?? this.timeoutMs);
         return new Promise((resolve, reject) => {
             // shell:false — claude is a native .exe on Windows, and avoiding the shell avoids quoting bugs.
             const child = spawn(this.bin, args, {
@@ -174,8 +175,8 @@ export class ClaudeCliAdapter implements InferenceAdapter {
             let err = '';
             const timer = setTimeout(() => {
                 child.kill();
-                reject(new Error(`claude CLI timed out after ${this.timeoutMs} ms`));
-            }, this.timeoutMs);
+                reject(new Error(`claude CLI timed out after ${timeoutMs} ms`));
+            }, timeoutMs);
             child.stdout.setEncoding('utf8').on('data', d => { out += d; });
             child.stderr.setEncoding('utf8').on('data', d => { err += d; });
             child.on('error', e => {

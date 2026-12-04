@@ -20,6 +20,8 @@ export interface CompletionRequest {
     webTools?: boolean;
     /** Per-call budget cap override (USD, notional). */
     maxBudgetUsd?: number;
+    /** Per-call time limit override (ms), e.g. for web research that legitimately takes longer. */
+    timeoutMs?: number;
     /** Local MCP servers for this call only (e.g. the office file tools), and the exact tool names allowed. */
     mcpServers?: Record<string, { command: string; args: string[]; env?: Record<string, string> }>;
     allowedMcpTools?: string[];
