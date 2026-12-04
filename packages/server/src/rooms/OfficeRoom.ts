@@ -15,7 +15,7 @@ import { WorkflowPlugin, LevelServices } from '../levels/workflows/types';
 import { createWorkflow } from '../levels/workflows';
 import { parseGoalRequest, parseGoalCommand } from '../levels/web/goal';
 import { usage } from '../usage/UsageService';
-import { NotesStore, isPreference, ftsQuery, NoteKind } from '../memory/notes';
+import { NotesStore, isPreference, ftsQuery, NoteKind, alreadyIn } from '../memory/notes';
 import type { Decision as PaceDecision } from '../usage/governor';
 import { extractText as extractDocText } from '../docs';
 import { TaskBrief, renderBrief, sanitizeFileName, taskFolderName, slugify, resolveInside, writeDeliverables, listOutputFiles, resolveOpenTarget, openPath, isSafeToOpen, README_NAME } from '../outputs';
@@ -1665,7 +1665,10 @@ export class OfficeRoom extends Room<OfficeState> {
     private async relevantMemory(id: string, text: string, recent: string[]): Promise<string[]> {
         if (!this.notes) return [];
         const out: string[] = [];
-        for (const n of await this.notes.search(id, text, 3)) out.push(`[${n.kind}] ${n.text}`);
+        for (const n of await this.notes.search(id, text, 6)) {
+            if (out.length >= 3) break;
+            if (!alreadyIn(n.text, recent)) out.push(`[${n.kind}] ${n.text}`);   // already in "Recent": don't pay for it twice
+        }
         if (out.length < 3) {
             for (const m of await this.memoryStore.searchMemories(id, ftsQuery(text), 3)) {
                 if (out.length >= 3) break;

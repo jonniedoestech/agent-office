@@ -156,6 +156,12 @@ export class NotesStore {
     }
 }
 
+/** A note already in the request's recent memories (same task title, or mostly the same words): don't send it twice. */
+export function alreadyIn(note: string, recent: string[]): boolean {
+    const head = note.split(':')[0].trim();
+    return recent.some(r => (head.length >= 12 && r.includes(head)) || overlap(note, r) >= 0.5);
+}
+
 /** Jon's message states a lasting preference ("I prefer", "always", "never", "please use", "don't"). */
 export function isPreference(text: string): boolean {
     return /\b(i (would )?prefer|i'd prefer|i like|i want|always|never|please (always|use|don'?t|avoid|keep)|don'?t (ever )?(use|send|add|write)|from now on)\b/i.test(text || '');

@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import sqlite3 from 'sqlite3';
 import { open, Database } from 'sqlite';
-import { NotesStore, NOTES_POLICY, ftsQuery, isPreference, keywords, overlap } from '../memory/notes';
+import { NotesStore, NOTES_POLICY, alreadyIn, ftsQuery, isPreference, keywords, overlap } from '../memory/notes';
 import { MemoryStore } from '../memory/MemoryStore';
 
 const DIR = path.resolve(__dirname, '../../.test-files/notes');
@@ -76,6 +76,12 @@ describe('notes: keyword search relevance', () => {
         const r = await n.search('alice', 'email launch Friday pricing slides budget weekly report', 3);
         expect(r.length).toBeLessThanOrEqual(3);
         expect(await n.search('alice', 'xylophone quantum', 3)).toEqual([]);  // nothing relevant: nothing added
+    });
+
+    test('a note already in the recent memories is not sent twice', () => {
+        const recent = ['Task #19 "Rewrite the client delay email in a friendlier tone" for User completed: I wrote a friendlier version'];
+        expect(alreadyIn('Rewrite the client delay email in a friendlier tone: I wrote a friendlier version', recent)).toBe(true);
+        expect(alreadyIn('Write 3 tips for a bakery pricing page: group items by category', recent)).toBe(false);
     });
 
     test('search input can never break the query (quoted terms only)', async () => {
