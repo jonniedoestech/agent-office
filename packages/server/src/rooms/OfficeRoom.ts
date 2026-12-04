@@ -15,6 +15,7 @@ import { WorkflowPlugin, LevelServices } from '../levels/workflows/types';
 import { createWorkflow } from '../levels/workflows';
 import { parseGoalRequest, parseGoalCommand } from '../levels/web/goal';
 import { usage } from '../usage/UsageService';
+import { NotesStore, isPreference, ftsQuery, NoteKind } from '../memory/notes';
 import type { Decision as PaceDecision } from '../usage/governor';
 import { extractText as extractDocText } from '../docs';
 import { TaskBrief, renderBrief, sanitizeFileName, taskFolderName, slugify, resolveInside, writeDeliverables, listOutputFiles, resolveOpenTarget, openPath, isSafeToOpen, README_NAME } from '../outputs';
@@ -150,6 +151,12 @@ export class OfficeRoom extends Room<OfficeState> {
     private workflowBusy = false;
     private workflowTick = 0;
     private governorTick = 0;
+    private notes!: NotesStore;
+    private noteUpkeepTick = 0;
+    private noteUpkeepBusy = false;
+    private lastBeat: Map<string, number> = new Map();
+    private lastInitiative: Map<string, number> = new Map();
+    private liveStats = { beats: 0, beatsWithCall: 0, initiatives: 0 };
     private lastHoldKey = '';
 
     /** The active level's room (REST endpoints act on it). */
@@ -194,6 +201,8 @@ export class OfficeRoom extends Room<OfficeState> {
         // Initialize memory store (one database per level)
         await this.memoryStore.initialize(levelDbPath(this.levelId));
         await usage.init(path.join(this.dataDir(), 'usage.db'));
+        this.notes = new NotesStore(this.memoryStore.getDb(), path.join(this.dataDir(), 'notes', this.levelId));
+        await this.notes.init();
         this.outputSettings.outputRoot = (await this.memoryStore.getSetting('outputRoot')) || this.defaultOutputRoot();
         this.outputSettings.autoOpen = (await this.memoryStore.getSetting('autoOpen')) !== 'false';
         console.log(`[Outputs] root=${this.outputSettings.outputRoot} autoOpen=${this.outputSettings.autoOpen}`);
@@ -273,6 +282,7 @@ export class OfficeRoom extends Room<OfficeState> {
                     if (lower.startsWith(prefix)) {
                         const body = text.slice(prefix.length).trim();
                         if (body) this.coreAgents.get(spec.id)?.receiveMessage({ from: 'User', to: spec.name, content: body, timestamp: this.state.officeTime });
+                        if (body && isPreference(body)) void this.addNote(spec.id, 'preference', `Jon: ${body}`);
                         return;
                     }
                 }
@@ -302,6 +312,7 @@ export class OfficeRoom extends Room<OfficeState> {
             const grants = { allow_edits: message?.allowEdits ? 1 : 0, allow_deletes: message?.allowDeletes ? 1 : 0 };
             const head = this.headId();
             if (!requestedAgent || requestedAgent === head) {
+                if (isPreference(title) && head) void this.addNote(head, 'preference', `Jon: ${title}`);
                 await this.openClarification(title, requestedAgent, requestedTier, grants);
                 return;
             }
@@ -1283,7 +1294,7 @@ export class OfficeRoom extends Room<OfficeState> {
                         const said = speaker ? line.slice(name(speaker).length + 1).trim() : line;
                         this.broadcast('chat', { sender: speaker ? name(speaker) : 'Pantry', text: `☕ ${said}` });
                     }
-                    for (const id of present) { this.countStep(id); await this.remember(id, `Pantry chat: ${text.replace(/\n/g, ' / ')}`, 'conversation', 0.3); }
+                    for (const id of present) await this.remember(id, `Pantry chat: ${text.replace(/\n/g, ' / ')}`, 'chatter', 0.1); // small talk: never work memory
                 }
             } else if (g.kind === 'tinker') {
                 const [a] = present;
@@ -1296,8 +1307,7 @@ export class OfficeRoom extends Room<OfficeState> {
                     try { const j = JSON.parse((text.match(/\{[\s\S]*\}/) || ['{}'])[0]); project = String(j.project || project).slice(0, 40); note = String(j.note || '').slice(0, 140); } catch { note = text.slice(0, 140); }
                     this.setActivity(a, `🧪 tinkering: ${project}`);
                     this.broadcast('chat', { sender: name(a), text: `🧪 Tinkering: ${project}${note ? ` (${note})` : ''}` });
-                    this.countStep(a);
-                    await this.remember(a, `Lab tinkering: ${project}. ${note}`, 'observation', 0.4);
+                    await this.remember(a, `Lab tinkering: ${project}. ${note}`, 'chatter', 0.1);
                 }
             } else if (g.kind === 'meeting') {
                 const chairId = g.chairId!;
@@ -1313,6 +1323,8 @@ export class OfficeRoom extends Room<OfficeState> {
                         this.broadcast('chat', { sender: speaker ? name(speaker) : 'Meeting', text: `📅 ${speaker ? line.slice(name(speaker).length + 1).trim() : line}` });
                     }
                     for (const id of present) { this.countStep(id); await this.remember(id, `Meeting "${g.agenda}" minutes: ${text.replace(/\n/g, ' / ')}`, 'task_result', 0.8); }
+                    const decision = text.split('\n').map(l => l.trim()).find(l => /^decision:/i.test(l));
+                    if (decision) for (const id of present) await this.addNote(id, 'decision', `${(g.agenda || 'Meeting').slice(0, 60)}: ${decision.replace(/^decision:\s*/i, '')}`);
                 }
             }
         } finally {
@@ -1642,6 +1654,119 @@ export class OfficeRoom extends Room<OfficeState> {
             .finally(() => { this.lastThink.set(id, Date.now()); this.thinkingLocks.set(id, false); });
     }
 
+    // ─── MEMORY: notes + keyword search ───
+
+    private async addNote(agentId: string, kind: NoteKind, text: string) {
+        if (!this.notes || !this.agentSpecs.has(agentId)) return;
+        try { await this.notes.add(agentId, kind, text, this.agentSpecs.get(agentId)?.name); } catch (e: any) { console.error(`[Notes] ${e?.message}`); }
+    }
+
+    /** The few notes and past memories most relevant to this step (not already in "recent"). */
+    private async relevantMemory(id: string, text: string, recent: string[]): Promise<string[]> {
+        if (!this.notes) return [];
+        const out: string[] = [];
+        for (const n of await this.notes.search(id, text, 3)) out.push(`[${n.kind}] ${n.text}`);
+        if (out.length < 3) {
+            for (const m of await this.memoryStore.searchMemories(id, ftsQuery(text), 3)) {
+                if (out.length >= 3) break;
+                if (recent.includes(m) || out.some(o => o.includes(m.slice(0, 60)))) continue;
+                out.push(m.slice(0, 160));
+            }
+        }
+        return out;
+    }
+
+    /** Size policy: merge and shorten notes over the limit with one cheap call when the budget allows. */
+    private async notesUpkeep() {
+        if (this.noteUpkeepBusy || !this.notes || !this.isActiveLevel() || this.paused || this.officeAsleep) return;
+        this.noteUpkeepBusy = true;
+        try {
+            for (const id of this.agentSpecs.keys()) {
+                if (!this.notes.needsCompaction(id)) continue;
+                const allowed = usage.decide('memory').allow;
+                const name = this.agentSpecs.get(id)?.name || id;
+                const res = await this.notes.compact(id, allowed ? async (list) => {
+                    const r = await this.adapter.complete({
+                        model: this.cfg.models.haiku,
+                        messages: [
+                            { role: 'system', content: 'You tidy an agent\'s notes. Reply with ONE JSON object only.' },
+                            { role: 'user', content: `Merge duplicates and shorten these notes. Keep decisions, Jon's preferences, results and lessons; drop anything that is chatter or no longer useful. At most 20 notes, each under 160 characters.\n${list.map(n => `- [${n.kind}] ${n.text}`).join('\n')}\nJSON: {"notes":[{"kind":"decision|preference|result|lesson","text":""}]}` },
+                        ],
+                        maxBudgetUsd: 0.05,
+                    });
+                    this.recordUsage(name, 'notes-compact', 'haiku', { model: r.model || this.cfg.models.haiku, costUsd: r.costUsd || 0, inTok: r.usage.prompt, outTok: r.usage.completion });
+                    const j = JSON.parse((r.content.match(/\{[\s\S]*\}/) || ['{}'])[0]);
+                    return Array.isArray(j.notes) ? j.notes.map((n: any) => ({ date: '', kind: n.kind, text: String(n.text || '') })) : null;
+                } : undefined, name);
+                console.log(`[Notes] ${name}: ${res.before} -> ${res.after} notes (${res.by})`);
+                break; // one agent per upkeep round
+            }
+        } catch (e: any) { console.error(`[Notes] upkeep failed: ${e?.message}`); }
+        finally { this.noteUpkeepBusy = false; }
+    }
+
+    // ─── LIVE MODE: a rhythm per agent; most beats are plain code and cost nothing ───
+
+    private liveBeats() {
+        const pace = usage.decide('work');
+        if (!pace.liveEffective || !this.isActiveLevel() || this.paused || this.officeAsleep) return;
+        const cfg = usage.config();
+        const now = Date.now();
+        for (const id of this.coreAgents.keys()) {
+            const every = (cfg.liveBeatByAgent[id] || cfg.liveBeatMs) * pace.gapFactor;
+            if (now - (this.lastBeat.get(id) || 0) < every) continue;
+            this.lastBeat.set(id, now);
+            this.liveStats.beats++;
+            const agent = this.coreAgents.get(id)!;
+            // Something changed (message, task): the normal, event-driven think handles it.
+            if (agent.inbox.length || this.taskQueues.get(id)?.length) { this.maybeThink(id); continue; }
+            // Otherwise, rarely and only with budget: one tiny initiative call on the cheapest tier.
+            if (now - (this.lastInitiative.get(id) || 0) < cfg.initiativeEveryMs) continue;
+            if (this.thinkingLocks.get(id) || (this.sleepPhase.get(id) || 'ACTIVE') !== 'ACTIVE' || this.activities.has(id)) continue;
+            if (!usage.decide('initiative').allow) continue;
+            this.lastInitiative.set(id, now);
+            void this.initiative(id);
+        }
+    }
+
+    private async initiative(id: string) {
+        const spec = this.agentSpecs.get(id);
+        const st = this.state.agents.get(id);
+        if (!spec) return;
+        this.thinkingLocks.set(id, true);
+        try {
+            const last = (await this.memoryStore.loadRecentMemories(id, 1))[0]?.content.slice(0, 100) || 'nothing yet';
+            const team = [...this.agentSpecs.values()].filter(s => s.id !== id).map(s => s.name).slice(0, 6).join(', ');
+            const r = await this.adapter.complete({
+                model: this.cfg.models.haiku,
+                messages: [
+                    { role: 'system', content: `You are ${spec.name}, ${spec.role}. Reply with ONE short JSON object only.` },
+                    { role: 'user', content: `Quiet moment. Last thing you did: ${last}. Team: ${team}. If one small useful thing is worth doing now, choose "say" (one line to a teammate) or "note" (a lesson worth keeping); otherwise "none". JSON {"do":"none|say|note","to":"name","text":"max 12 words"}` },
+                ],
+                maxBudgetUsd: 0.02,
+            });
+            this.recordUsage(spec.name, 'initiative', 'haiku', { model: r.model || this.cfg.models.haiku, costUsd: r.costUsd || 0, inTok: r.usage.prompt, outTok: r.usage.completion });
+            this.liveStats.beatsWithCall++; this.liveStats.initiatives++;
+            let j: any = {};
+            try { j = JSON.parse((r.content.match(/\{[\s\S]*\}/) || ['{}'])[0]); } catch { j = {}; }
+            const text = String(j.text || '').replace(/\s+/g, ' ').trim().split(' ').slice(0, 14).join(' ').slice(0, 100);
+            if (j.do === 'say' && text) {
+                // Ambient only: shown as a bubble and in chat, not sent to the teammate's inbox (no chain of calls).
+                const to = this.findAgentIdByName(String(j.to || ''));
+                if (st) st.thought = text;
+                this.broadcast('chat', { sender: spec.name, text: `💡 ${to ? `(to ${this.agentSpecs.get(to)!.name}) ` : ''}${text}` });
+                await this.remember(id, `Said in passing: ${text}`, 'chatter', 0.1);
+            } else if (j.do === 'note' && text) {
+                await this.addNote(id, 'lesson', text);
+            }
+        } catch (e: any) {
+            if (e?.kind === 'usage_limit') this.pauseForUsageLimit(e);
+            else console.error(`[Live] initiative failed for ${id}: ${e?.message}`);
+        } finally {
+            this.thinkingLocks.set(id, false);
+        }
+    }
+
     /** Plain words for a hold, with when it ends. */
     private holdText(d: PaceDecision): string {
         const when = d.resumeAt ? new Date(d.resumeAt).toLocaleString('en-SG', { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : null;
@@ -1705,9 +1830,10 @@ export class OfficeRoom extends Room<OfficeState> {
 
         const inbox = agent.getUnreadMessages();
         agent.clearInbox();
-        for (const m of inbox) await this.remember(id, `${m.from} said: ${m.content}`, 'conversation', 0.6);
-
+        // Load "recent" before storing the new messages: they are already in the request as unread messages.
         const recent = await this.memoryStore.loadRecentMemories(id, L.keepRecentMemories);
+        for (const m of inbox) await this.remember(id, `${m.from} said: ${m.content}`, 'conversation', 0.6);
+        const relevant = await this.relevantMemory(id, [task?.title || '', ...inbox.map(m => m.content)].join(' '), recent.map(m => m.content));
         const teammates = [...this.agentSpecs.values()].filter(s => s.id !== id).map(s => ({ name: s.name, role: s.role, distance: 0 }));
         if (st) { st.model = model; st.action = 'think'; } // 💭 emote while thinking; no text bubble
         const fileCall = await this.fileToolsFor(id, task ? task.id : null);
@@ -1724,6 +1850,7 @@ export class OfficeRoom extends Room<OfficeState> {
             recentMessages: inbox,
             memories: recent.map(m => `[${m.type}] ${m.content.slice(0, 200)}`),
             summary: this.summaries.get(id),
+            notes: relevant,
         }, model, {
             webTools: !!spec.webSearch,
             maxBudgetUsd: spec.webSearch ? W.maxBudgetUsdPerCall : undefined,
@@ -2006,6 +2133,7 @@ export class OfficeRoom extends Room<OfficeState> {
         if (row?.parent_id) this.openChildren.set(row.parent_id, Math.max(0, (this.openChildren.get(row.parent_id) || 0) - 1));
         const planned = row ? await this.advancePlan(row, status, result) : false;
         await this.remember(agentId, `Task #${taskId} "${title}" for ${requester} ${status}: ${result.slice(0, 200)}`, 'task_result', 0.9);
+        await this.addNote(agentId, status === 'completed' ? 'result' : 'lesson', status === 'completed' ? `${title}: ${result.replace(/\s+/g, ' ').slice(0, 140)}` : `Blocked on "${title}": ${result.replace(/\s+/g, ' ').slice(0, 140)}`);
         if (!planned && createdBy && this.coreAgents.has(createdBy)) {
             this.coreAgents.get(createdBy)!.receiveMessage({
                 from: spec.name, to: this.agentSpecs.get(createdBy)!.name,
@@ -2052,7 +2180,9 @@ export class OfficeRoom extends Room<OfficeState> {
 
         // ─── AGENT THINK CYCLE (event-driven, capped) ───
         this.coreAgents.forEach((_, id) => this.maybeThink(id));
-        if (++this.governorTick >= 100) { this.governorTick = 0; this.broadcast('usage-governor', usage.status()); this.noteHold(usage.decide('work')); }
+        if (++this.governorTick >= 100) { this.governorTick = 0; this.broadcast('usage-governor', { ...usage.status(), live: this.liveStats }); this.noteHold(usage.decide('work')); }
+        if (++this.noteUpkeepTick >= 3000) { this.noteUpkeepTick = 0; void this.notesUpkeep(); }           // every ~5 minutes
+        this.liveBeats();
 
         // ─── MOVEMENT: BFS through doors on the shared layout (server-enforced) ───
         this.demoTickCount++;
