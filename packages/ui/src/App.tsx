@@ -13,6 +13,7 @@ import { FileActivityPanel } from './components/FileActivityPanel';
 
 import { LevelSwitcher } from './components/LevelSwitcher';
 import { LeadBoard } from './components/LeadBoard';
+import { UsagePanel } from './components/UsagePanel';
 
 export function App() {
     return (
@@ -34,6 +35,7 @@ export function App() {
             <SettingsPanel />
             <LevelSwitcher />
             <LeadBoard />
+            <UsagePanel />
         </>
     );
 }

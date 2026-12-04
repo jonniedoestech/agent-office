@@ -7,7 +7,8 @@ const PANELS = [
     { id: 'office-chat', label: '💬 Chat', name: 'chat' },
     { id: 'agent-pulse', label: '📈 Pulse', name: 'pulse' },
     { id: 'file-activity', label: '📁 Files', name: 'files' },
-    { id: 'lead-board', label: '🌐 Leads', name: 'leads' }
+    { id: 'lead-board', label: '🌐 Leads', name: 'leads' },
+    { id: 'usage-governor', label: '📊 Usage', name: 'usage' }
 ];
 
 export function PanelToolbar() {
