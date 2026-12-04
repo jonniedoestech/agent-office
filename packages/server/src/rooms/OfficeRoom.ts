@@ -14,6 +14,8 @@ import { LevelDef, DEFAULT_LEVEL_ID, loadLevels, applyLevel, initActiveLevel, ge
 import { WorkflowPlugin, LevelServices } from '../levels/workflows/types';
 import { createWorkflow } from '../levels/workflows';
 import { parseGoalRequest, parseGoalCommand } from '../levels/web/goal';
+import { usage } from '../usage/UsageService';
+import type { Decision as PaceDecision } from '../usage/governor';
 import { extractText as extractDocText } from '../docs';
 import { TaskBrief, renderBrief, sanitizeFileName, taskFolderName, slugify, resolveInside, writeDeliverables, listOutputFiles, resolveOpenTarget, openPath, isSafeToOpen, README_NAME } from '../outputs';
 import { MemoryStore } from '../memory/MemoryStore';
@@ -63,6 +65,7 @@ export class OfficeRoom extends Room<OfficeState> {
         timeoutMs: this.cfg.limits.callTimeoutMs,
         maxBudgetUsdPerCall: this.cfg.limits.maxBudgetUsdPerCall,
         binArgs: this.cfg.claudeBinArgs,
+        onRateLimit: (r) => { void usage.observe({ ...r, source: 'cli' }); },
     });
     private agentSpecs: Map<string, AgentSpec> = new Map();
     private taskQueues: Map<string, number[]> = new Map();
@@ -146,6 +149,8 @@ export class OfficeRoom extends Room<OfficeState> {
     private workflow?: WorkflowPlugin;
     private workflowBusy = false;
     private workflowTick = 0;
+    private governorTick = 0;
+    private lastHoldKey = '';
 
     /** The active level's room (REST endpoints act on it). */
     static getActiveRoom(): OfficeRoom | null {
@@ -188,6 +193,7 @@ export class OfficeRoom extends Room<OfficeState> {
 
         // Initialize memory store (one database per level)
         await this.memoryStore.initialize(levelDbPath(this.levelId));
+        await usage.init(path.join(this.dataDir(), 'usage.db'));
         this.outputSettings.outputRoot = (await this.memoryStore.getSetting('outputRoot')) || this.defaultOutputRoot();
         this.outputSettings.autoOpen = (await this.memoryStore.getSetting('autoOpen')) !== 'false';
         console.log(`[Outputs] root=${this.outputSettings.outputRoot} autoOpen=${this.outputSettings.autoOpen}`);
@@ -380,7 +386,19 @@ export class OfficeRoom extends Room<OfficeState> {
             catch (e: any) { client.send('workflow-error', { message: String(e?.message || e).slice(0, 300) }); }
         });
 
+        // Usage panel: status, settings (saved) and a manual reading of Claude's usage settings.
+        this.onMessage('governor-get', (client) => client.send('usage-governor', usage.status()));
+        this.onMessage('governor-save', async (client, message) => {
+            await usage.saveConfig(message?.config || {});
+            for (const r of OfficeRoom.rooms.values()) r.broadcast('usage-governor', usage.status());
+            this.broadcast('chat', { sender: 'System', text: `⚙️ Usage settings saved: office gets ${usage.config().weeklySharePct}% of your week, at most ${usage.config().sessionSharePct}% of any 5-hour window; mode ${usage.config().mode === 'live' ? 'Live' : 'Eco'}.` });
+        });
+        this.onMessage('governor-reading', async (client, message) => {
+            try { await usage.manualReading(Number(message?.sessionPct), Number(message?.weekPct)); client.send('usage-governor', usage.status()); }
+            catch (e: any) { client.send('usage-governor-error', { message: String(e?.message || e) }); }
+        });
         this.onMessage('sync-request', async (client) => {
+            client.send('usage-governor', usage.status());
             client.send('levels', OfficeRoom.levelsPayload());
             if (this.workflow) client.send('workflow-sync', await this.workflow.snapshot());
             client.send('tasks-sync', await this.memoryStore.getTasks());
@@ -594,15 +612,21 @@ export class OfficeRoom extends Room<OfficeState> {
             level: this.level,
             db: () => this.memoryStore.getDb(),
             outputRoot: () => this.outputSettings.outputRoot,
-            canRun: () => this.isActiveLevel() && !this.paused && !this.officeAsleep,
+            canRun: () => this.isActiveLevel() && !this.paused && !this.officeAsleep && usage.decide('work').allow,
             agents: () => [...this.agentSpecs.values()],
             head: () => [...this.agentSpecs.values()].find(s => s.head),
             callAgent: (agentId, req) => this.callAgentForWorkflow(agentId, req),
-            status: () => ({
-                active: this.isActiveLevel(), paused: this.paused, asleep: this.officeAsleep,
-                pauseReason: this.pauseInfo.reason, pauseMessage: this.pauseInfo.message, resetAt: this.pauseInfo.resetAt,
-                budgetUsd: this.cfg.limits.sessionBudgetUsd, usedUsd: this.usage.costUsd,
-            }),
+            status: () => {
+                const base = {
+                    active: this.isActiveLevel(), paused: this.paused, asleep: this.officeAsleep,
+                    pauseReason: this.pauseInfo.reason as string | null, pauseMessage: this.pauseInfo.message, resetAt: this.pauseInfo.resetAt,
+                    budgetUsd: this.cfg.limits.sessionBudgetUsd, usedUsd: this.usage.costUsd,
+                };
+                const pace = usage.decide('work');
+                // The pace controller holding the office looks like a pause to plugins, with its own reason.
+                if (!pace.allow && !this.paused && !this.officeAsleep) return { ...base, paused: true, pauseReason: 'pace', pauseMessage: this.holdText(pace), resetAt: pace.resumeAt ? new Date(pace.resumeAt).toLocaleString() : null };
+                return base;
+            },
             createUserTask: async (title) => {
                 const head = this.headId() || null;
                 const id = await this.memoryStore.createTask(title, head, 'haiku', 'workflow', { status: 'in_progress' });
@@ -639,7 +663,9 @@ export class OfficeRoom extends Room<OfficeState> {
         const spec = this.agentSpecs.get(agentId);
         if (!spec) return { ok: false, error: `no agent ${agentId} on this level` };
         const L = this.cfg.limits;
-        if (this.usage.costUsd >= L.sessionBudgetUsd) { this.setPaused('budget', `Session budget $${L.sessionBudgetUsd} reached. Office paused.`); return { ok: false, error: 'session budget reached' }; }
+        const pace = usage.decide('work');
+        if (!pace.allow) { this.noteHold(pace); return { ok: false, error: `pace: ${pace.reason}` }; }
+        if (!pace.calibrated && this.usage.costUsd >= L.sessionBudgetUsd) { this.setPaused('budget', `Session budget $${L.sessionBudgetUsd} reached. Office paused.`); return { ok: false, error: 'session budget reached' }; }
         if ((this.steps.get(agentId) || 0) >= this.stepCap(agentId)) {
             // Pause visibly (banner + Resume) instead of refusing quietly on every tick.
             this.setPaused('steps', `${spec.name} reached the step cap (${this.stepCap(agentId)}) for this session. Office paused.`);
@@ -1113,7 +1139,8 @@ export class OfficeRoom extends Room<OfficeState> {
     }
 
     private canSpendRoomCall(): boolean {
-        return !this.paused && this.roomCalls < this.cfg.rooms.maxRoomCallsPerSession && this.usage.costUsd < this.cfg.limits.sessionBudgetUsd;
+        const pace = usage.decide('chat');
+        return !this.paused && pace.allow && this.roomCalls < this.cfg.rooms.maxRoomCallsPerSession && (pace.calibrated || this.usage.costUsd < this.cfg.limits.sessionBudgetUsd);
     }
 
     private setActivity(id: string, label: string) {
@@ -1422,6 +1449,13 @@ export class OfficeRoom extends Room<OfficeState> {
         const headSt = head ? this.state.agents.get(head) : undefined;
         if (headSt) { headSt.action = 'think'; this.setActivity(head!, `🤔 reviewing #${taskId}`); }
         const tier: Tier = this.cfg.routing.clarifyTier || 'haiku';
+        const pace = usage.decide('work');
+        if (!pace.allow) {
+            this.gateRunning.delete(taskId);
+            this.noteHold(pace);
+            setTimeout(() => void this.runGate(taskId), Math.max(30_000, (pace.resumeAt || Date.now() + 60_000) - Date.now()));
+            return;
+        }
         const state = JSON.parse(task.clarify || '{}');
         try {
             const res = await this.adapter.complete({
@@ -1580,10 +1614,13 @@ export class OfficeRoom extends Room<OfficeState> {
         // Waiting for teammates: a task with unfinished delegated parts needs no call until a message arrives.
         const current = this.taskQueues.get(id)?.[0];
         if (current && (this.openChildren.get(current) || 0) > 0 && agent.inbox.length === 0) return;
-        if (Date.now() - (this.lastThink.get(id) || 0) < this.cfg.limits.minThinkGapMs) return;
+        const pace = usage.decide('work');
+        if (!pace.allow) { this.noteHold(pace); return; }
+        this.noteHold(pace);
+        if (Date.now() - (this.lastThink.get(id) || 0) < this.cfg.limits.minThinkGapMs * pace.gapFactor) return;
 
         const L = this.cfg.limits;
-        if (this.usage.costUsd >= L.sessionBudgetUsd) {
+        if (!pace.calibrated && this.usage.costUsd >= L.sessionBudgetUsd) {
             this.setPaused('budget', `Session budget $${L.sessionBudgetUsd} reached. Office paused.`);
             return;
         }
@@ -1605,11 +1642,30 @@ export class OfficeRoom extends Room<OfficeState> {
             .finally(() => { this.lastThink.set(id, Date.now()); this.thinkingLocks.set(id, false); });
     }
 
+    /** Plain words for a hold, with when it ends. */
+    private holdText(d: PaceDecision): string {
+        const when = d.resumeAt ? new Date(d.resumeAt).toLocaleString('en-SG', { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : null;
+        return `${d.reason || 'The office is resting to stay inside your usage budget.'}${when ? ` Resumes about ${when}.` : ''}`;
+    }
+
+    /** Say once in chat when the pace controller starts or stops resting/slowing the office. */
+    private noteHold(d: PaceDecision) {
+        const key = !d.allow ? `hold:${d.hold}` : d.gapFactor > 1 ? 'slow' : '';
+        if (key === this.lastHoldKey) return;
+        const was = this.lastHoldKey;
+        this.lastHoldKey = key;
+        if (!d.allow) this.broadcast('chat', { sender: 'System', text: `⏳ ${this.holdText(d)}` });
+        else if (key === 'slow') this.broadcast('chat', { sender: 'System', text: '🐢 The office is slowing down to stay inside this hour\'s budget.' });
+        else if (was) this.broadcast('chat', { sender: 'System', text: '▶️ Office pace back to normal.' });
+        this.broadcast('usage-governor', usage.status());
+    }
+
     private recordUsage(who: string, purpose: string, tier: Tier, meta: { model: string; costUsd: number; inTok: number; outTok: number; toolTurns?: number }) {
         this.usage.calls++;
         this.usage.costUsd += meta.costUsd;
         const m = this.usage.byModel[meta.model] || (this.usage.byModel[meta.model] = { calls: 0, inTok: 0, outTok: 0 });
         m.calls++; m.inTok += meta.inTok; m.outTok += meta.outTok;
+        void usage.record({ level: this.levelId, agent: who, purpose, tier, model: meta.model, inTok: meta.inTok, outTok: meta.outTok, costUsd: meta.costUsd });
         console.log(`[LLM] ${who} ${purpose} tier=${tier} model=${meta.model} in=${meta.inTok} out=${meta.outTok} cost=$${meta.costUsd.toFixed(4)} total=$${this.usage.costUsd.toFixed(4)}${meta.toolTurns ? ` web=🔎x${meta.toolTurns}` : ''}`);
     }
 
@@ -1643,7 +1699,7 @@ export class OfficeRoom extends Room<OfficeState> {
 
         const taskId = this.taskQueues.get(id)?.[0];
         const task = taskId ? await this.memoryStore.getTask(taskId) : undefined;
-        const tier: Tier = task && isTier(task.tier) ? task.tier : spec.tier;
+        const tier: Tier = task && isTier(task.tier) ? task.tier : (spec.tier === 'opus' ? 'sonnet' : spec.tier); // background thinking never uses Opus
         const model = this.cfg.models[tier];
         const step = task ? await this.memoryStore.incrementTaskSteps(task.id, model) : 0;
 
@@ -1966,6 +2022,7 @@ export class OfficeRoom extends Room<OfficeState> {
         const { summary, lastMemoryId } = await this.memoryStore.getSummary(id);
         const rows = await this.memoryStore.getUnsummarised(id, lastMemoryId);
         if (rows.length < L.summariseAfterMemories) return;
+        if (!usage.decide('memory').allow) return; // upkeep waits for budget
         const fold = rows.slice(0, rows.length - L.keepRecentMemories);
         const tier = this.cfg.routing.summaryTier;
         try {
@@ -1995,6 +2052,7 @@ export class OfficeRoom extends Room<OfficeState> {
 
         // ─── AGENT THINK CYCLE (event-driven, capped) ───
         this.coreAgents.forEach((_, id) => this.maybeThink(id));
+        if (++this.governorTick >= 100) { this.governorTick = 0; this.broadcast('usage-governor', usage.status()); this.noteHold(usage.decide('work')); }
 
         // ─── MOVEMENT: BFS through doors on the shared layout (server-enforced) ───
         this.demoTickCount++;

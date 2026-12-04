@@ -83,7 +83,7 @@ export function createWebLeads(svc: LevelServices): WorkflowPlugin {
         if (!r.ok) {
             const e: any = new Error(r.error);
             // Only "the office cannot run right now" is postponed; real failures count as errors (no silent retry loop).
-            e.soft = !!r.usageLimit || /step cap|session budget|not active or office paused/i.test(r.error);
+            e.soft = !!r.usageLimit || /step cap|session budget|not active or office paused|^pace:/i.test(r.error);
             e.usageLimit = r.usageLimit;
             throw e;
         }
@@ -452,6 +452,7 @@ ${l.evidence.map(e => `- ${e.fact} (${e.source})`).join('\n')}
         if (st.asleep || st.pauseReason === 'usage_limit') return 'usage_limit';
         if (st.pauseReason === 'budget') return 'budget';
         if (st.pauseReason === 'steps') return 'steps';
+        if (st.pauseReason === 'pace') return 'pace';
         return 'paused';
     }
     function softReason(e: any): string {
@@ -469,6 +470,7 @@ ${l.evidence.map(e => `- ${e.fact} (${e.source})`).join('\n')}
             case 'steps': return `${st.pauseMessage || 'an agent reached its step cap.'} Press Resume on the banner or the Task Board to reset the counters, and the goal continues.`;
             case 'usage_limit': return `Claude's usage limit is reached, so the office is asleep${st.resetAt ? ` (resets ${st.resetAt})` : ''}. The goal continues where it stopped when the office wakes up; press Resume after the reset if it does not.`;
             case 'waiting': return 'nothing to work on right now; the next search is planned within a minute.';
+            case 'pace': return `the office is pacing itself to stay inside your usage budget. ${st.pauseMessage} The goal continues by itself.`;
             default: return `the office is paused (${st.pauseMessage || 'see the banner'}). Resume it and the goal continues.`;
         }
     }
