@@ -148,6 +148,10 @@ export class MemoryStore {
             try { await this.db.exec(`ALTER TABLE agent_profiles ADD COLUMN ${col}`); } catch { /* exists */ }
         }
 
+        // Keyword index over past work memories (chatter excluded), rebuilt if empty.
+        await this.db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, agent_id UNINDEXED, mem_id UNINDEXED, tokenize = 'porter unicode61')`);
+        if (!(await this.db.get('SELECT 1 AS x FROM memories_fts LIMIT 1')))
+            await this.db.run("INSERT INTO memories_fts (content, agent_id, mem_id) SELECT content, agent_id, id FROM memories WHERE type != 'chatter'");
         console.log('[MemoryStore] SQLite initialized at', dbPath);
     }
 
@@ -155,17 +159,25 @@ export class MemoryStore {
 
     async saveMemory(agentId: string, entry: MemoryEntry, sessionId?: string): Promise<void> {
         if (!this.db) return;
-        await this.db.run(
+        const r = await this.db.run(
             'INSERT INTO memories (agent_id, content, type, timestamp, importance, session_id) VALUES (?, ?, ?, ?, ?, ?)',
             [agentId, entry.content, entry.type, entry.timestamp, entry.importance, sessionId || null]
         );
+        if (entry.type !== 'chatter') await this.db.run('INSERT INTO memories_fts (content, agent_id, mem_id) VALUES (?, ?, ?)', [entry.content, agentId, r.lastID]);
+    }
+
+    /** Past work memories most relevant to this text (keyword search, best first). */
+    async searchMemories(agentId: string, ftsQuery: string | null, k: number): Promise<string[]> {
+        if (!this.db || !ftsQuery) return [];
+        const rows = await this.db.all('SELECT content FROM memories_fts WHERE memories_fts MATCH ? AND agent_id = ? ORDER BY bm25(memories_fts) LIMIT ?', [ftsQuery, agentId, k]);
+        return rows.map((r: any) => r.content);
     }
 
     /** Latest N raw memories, oldest first. */
     async loadRecentMemories(agentId: string, limit: number): Promise<MemoryEntry[]> {
         if (!this.db) return [];
         const rows = await this.db.all(
-            'SELECT content, type, timestamp, importance FROM memories WHERE agent_id = ? ORDER BY id DESC LIMIT ?',
+            "SELECT content, type, timestamp, importance FROM memories WHERE agent_id = ? AND type != 'chatter' ORDER BY id DESC LIMIT ?",
             [agentId, limit]
         );
         return rows.reverse().map((r: any) => ({ content: r.content, type: r.type, timestamp: r.timestamp, importance: r.importance }));
@@ -180,7 +192,7 @@ export class MemoryStore {
     /** Memories not yet folded into the summary. */
     async getUnsummarised(agentId: string, afterId: number): Promise<Array<{ id: number; content: string; type: string }>> {
         if (!this.db) return [];
-        return this.db.all('SELECT id, content, type FROM memories WHERE agent_id = ? AND id > ? ORDER BY id ASC', [agentId, afterId]);
+        return this.db.all("SELECT id, content, type FROM memories WHERE agent_id = ? AND id > ? AND type != 'chatter' ORDER BY id ASC", [agentId, afterId]);
     }
 
     async saveSummary(agentId: string, summary: string, lastMemoryId: number): Promise<void> {

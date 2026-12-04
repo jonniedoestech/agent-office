@@ -12,6 +12,8 @@ export interface Perception {
     memories: string[];
     /** Rolling summary of older memories (persisted in SQLite). */
     summary?: string;
+    /** The few notes/past memories most relevant to this step (keyword search). */
+    notes?: string[];
 }
 
 export interface Decision {
@@ -77,7 +79,8 @@ export interface ConversationMessage {
 
 export interface MemoryEntry {
     content: string;
-    type: 'thought' | 'conversation' | 'task_result' | 'observation' | 'achievement' | 'relationship';
+    /** chatter = room small talk (pantry, lab): never used as work memory. */
+    type: 'thought' | 'conversation' | 'task_result' | 'observation' | 'achievement' | 'relationship' | 'chatter';
     timestamp: string;
     importance: number; // 0-1
 }
@@ -198,6 +201,7 @@ Rules: use talk only when a message needs an answer or you need information; ple
             parts.push('Unread messages:\n' + perception.recentMessages.map(m => `- ${m.from}: ${m.content}`).join('\n'));
         }
         if (perception.summary) parts.push(`Memory summary: ${perception.summary}`);
+        if (perception.notes?.length) parts.push('Relevant notes:\n' + perception.notes.map(n => `- ${n}`).join('\n'));
         if (perception.memories.length > 0) parts.push('Recent:\n' + perception.memories.map(m => `- ${m}`).join('\n'));
 
         try {
