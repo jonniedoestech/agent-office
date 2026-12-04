@@ -609,6 +609,11 @@ JSON: {"query":"a short search such as 'florists in Joo Chiat'"}`);
     /** No lead may sit without a priority and a next step (e.g. after a Retry, or an old failed audit). */
     async function repairStuck() {
         for (const l of await store.all()) {
+            // During a goal, older B2B/industrial candidates are not worth the tokens either (new ones are skipped at intake).
+            if (goalRunning() && ['found', 'qualified', 'audited'].includes(l.stage)) {
+                const avoid = avoidReason(l, gc);
+                if (avoid) { await store.update(l.id, { skip_reason: avoid }); await store.setStage(l.id, 'skipped', 'server', avoid); continue; }
+            }
             if (!l.worth_pass || !['qualified', 'audited'].includes(l.stage)) continue;
             if (l.website && l.audit !== null && l.audit_score === null) {        // a failed/unfinished check: run it again
                 await store.update(l.id, { audit: null, audit_outdated: null, priority: null });

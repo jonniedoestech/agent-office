@@ -131,7 +131,7 @@
       "usdPerCompletedEstimate": 1.5,
       "categories": ["cafe", "bakery", "hawker stall or small eatery", "hair salon", "barber", "nail salon", "beauty or massage spa", "florist", "tailor or alterations", "optician", "pet groomer", "tuition centre", "yoga or pilates studio", "bicycle shop", "independent bookshop", "laundry and dry cleaning", "photography studio", "music school"],
       "neighbourhoods": ["Tiong Bahru", "Joo Chiat", "Katong", "Toa Payoh", "Ang Mo Kio", "Bedok", "Serangoon Gardens", "Holland Village", "Clementi", "Jurong East", "Geylang", "Bukit Timah"],
-      "avoid": ["b2b", "industrial", "wholesale", "manufactur", "logistics", "warehouse", "factory", "freight", "supplier", "distributor", "fabricat", "engineering services", "trading pte"]
+      "avoid": ["b2b", "industrial", "wholesale", "manufactur", "logistics", "warehouse", "factory", "freight", "supplier", "distributor", "fabricat", "engineering services", "trading pte", "iron works", "metal works", "machining"]
     },
     "agentNote": "On this level the lead pipeline (find, worth it, audit, build, QA, Mr Lee review, preview, outreach) is run by the server, not by agents in chat. Jon starts it with the Goal control on the lead board, the Run button and search box, or by asking Mr Lee e.g. 'find leads until 3 pipelines are completed' (optionally 'focus on florists in Joo Chiat'); progress is posted in chat and on the lead board. Never say you are blocked or ask for the pipeline config: tell Jon how to start or check it."
   }

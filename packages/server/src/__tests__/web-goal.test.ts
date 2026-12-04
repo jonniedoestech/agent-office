@@ -279,4 +279,16 @@ describe('retry fix', () => {
         expect(lead.stage).toBe('skipped');
         expect(lead.skipReason).toMatch(/already reasonably modern/);
     });
+
+    test('during a goal, older B2B/industrial candidates already in the pipeline are skipped, not built', async () => {
+        const h = await harness(pipelineReplies);
+        await h.db.run("INSERT INTO leads (name, category, area, website, sources, evidence, stage, worth_pass, worth_score, priority) VALUES (?, ?, ?, '', ?, '[]', 'qualified', 1, 0.9, 2.9)",
+            ['Ong Kian Hin Iron Works Pte Ltd', 'metal fabrication', 'Kallang', JSON.stringify(['https://maps.example/ong'])]);
+        await h.send('goal-start', { target: 1 });
+        await h.run(1);
+        const ong = (await h.snap()).leads.find((l: any) => /Iron Works/.test(l.name));
+        expect(ong.stage).toBe('skipped');
+        expect(ong.skipReason).toMatch(/B2B and industrial/);
+        expect(h.calls.some(c => c.step === 'build')).toBe(false);
+    });
 });
