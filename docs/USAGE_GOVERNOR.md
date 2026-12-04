@@ -48,3 +48,12 @@ tight. Pantry/lab chat has its own small share and is stored as chatter, never a
 - **Keyword search**: SQLite full-text index over notes and past memories; only the top 3 relevant items go into a
   request. Semantic search is added only if keyword search misses things on a test set.
 - Tokens per request are measured before and after.
+
+## Measured (real run, 5 Dec 2026)
+- Calibration from Claude's own readings: 1% of the 5-hour window ≈ $0.0196 notional (one sample, from 87%→89%
+  while the office spent $0.039). The week stayed at 54%, so the week size is still the cautious assumption.
+- Same task, same agent, Haiku, old vs new memory: 1,216 vs 1,372 input tokens (+13%). The new request carried the
+  earlier bakery tips and Jon's "short answers" preference and the answer used them; the old one could not see them.
+  Fixed during the run: a note that was already in "Recent" was being sent twice (1,438 → 1,372).
+- Real work calls in the run: Sonnet tasks 1,790–2,747 input tokens (5,960 with a web search), Haiku reply 1,684.
+  About 1,000 of each is the fixed instructions; memory is 150–350.

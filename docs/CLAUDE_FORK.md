@@ -134,7 +134,8 @@ Using the UI:
   (the manager currently reports review findings rather than sending the work back).
 - Web search (needed a Tavily API key) and code execution: both tools return "disabled (deferred)".
 - Hiring new agents at runtime (the `hire_agent` flow was removed from the loop).
-- Semantic memory search (embeddings came from Ollama); recall is recency + summary.
+- Semantic memory search (embeddings would need a local model download): keyword search found the right note for
+  12 of 12 realistic test queries, and 2 of 3 pure paraphrases (no shared words); see `memory-notes.test.ts`.
 - Viral/chaos/relationship/highlight/recap/layout-editor panels are hidden from the UI. Server code is kept, no LLM use.
 - Streaming responses, per-agent model display in Agent Pulse, Docker files (still reference the old setup),
   the `packages/cli` scaffold (still defaults to `ollama`), the upstream README body.
@@ -153,3 +154,25 @@ Using the UI:
   what completed and where, what was skipped and why, and what is left for you. Press Continue to keep going.
 - Nothing is ever sent, published or dialled. Searches are planned automatically (one cheap call each) from your
   focus and customer-facing categories, never repeated; B2B/industrial firms and already-known businesses are skipped.
+
+## Usage budget, Eco/Live and memory (📊 Usage panel)
+- **Set the target**: open 📊 Usage → Settings. *Weekly share* (default 60%) is how much of your Claude week the
+  office may use; *Max share of any 5-hour window* (80%) caps a single session; *Safety margin* (5%) is kept free on
+  top. Weekly reset day/time is only used if Claude does not report it. Optional: lighter use on weekday evenings
+  (21:00–03:00 Singapore). Settings are saved in `packages/server/data/usage.db`.
+- **Calibrate**: automatic. Every Claude call reports your account's 5-hour and weekly use; the office compares the
+  rise with what it spent. Once your 5-hour figure has moved 2+ points the panel says *Provisional*, then *Good*.
+  The week size is learnt when both of your windows rise together by 2+ points (any use counts, yours too). Until
+  then the office assumes the cautious minimum and runs slower than its weekly share; the panel says so. If no
+  reading arrives for a day, type the two % from Claude's usage settings in the panel and press Save reading.
+- **What it does**: spreads the office's use evenly (hourly budget = the smaller of session cap ÷ 5 h and weekly
+  share ÷ 168 h), slows agents down as the hour's budget runs low, and rests with a resume time when it is used up.
+  It always rests when your account is within the safety margin of either real limit. The usage-limit sleep is
+  still there as a backstop. Background thinking never uses Opus; room chat (pantry, lab) has its own 10% allowance.
+- **Eco / Live**: Eco (default) thinks only when there is work. Live gives each agent a 15 s beat; a beat costs
+  nothing unless something changed (a message or task), plus an occasional tiny initiative call on Haiku (at most one
+  every 10 min per agent). Live needs calibration and enough budget, otherwise it falls back to Eco and says why.
+- **Memory**: each agent has `packages/server/data/notes/<level>/<agent>.md` (plain text, editable): your
+  preferences, decisions, task results and lessons, never chatter. Near-duplicates are merged; above 30 notes it is
+  merged by one cheap call (or trimmed by code). Each request carries the rolling summary, the last 3 entries and
+  the 3 most relevant notes found by keyword search (SQLite full-text).
