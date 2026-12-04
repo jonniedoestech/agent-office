@@ -51,3 +51,44 @@ agent file tools in pipeline calls; no API key (subscription `claude -p`, headle
 ## Threats tested
 Prompt injection in scraped pages/leads, invented details in a build, missing banner, outreach without opt-out or with
 fake urgency, inactive level making calls, level data leaking between levels, paths outside the output folder.
+
+## Goal runs on the web level (design note)
+
+**Problem.** The pipeline only moved while Run was on and a search was typed; with an empty queue it idled silently.
+Asking an agent to "find leads until 3 pipelines are completed" got BLOCKED, because agents are text-only.
+
+**Goal** (one at a time, persisted in the level DB setting `web.goal`, survives restarts): target N, optional focus,
+limits, baseline (leads already successful before the goal), completed lead ids, leads examined, searches run,
+estimated usage, current activity, pause reason, final report. Limits default from `workflow.goal.limits` in
+`config/levels/web.json`: max searches, max leads examined, max fix rounds per lead, max estimated USD per goal.
+
+**Successful pipeline** (config `workflow.goal.success`): the lead reached `awaiting_review` (or later `sent` by you)
+with Mr Lee's approval recorded and a finished outreach email draft or call task. Skipped, errored, rejected,
+needs-changes and "no contact route" leads never count.
+
+**Loop** (inside the existing one-step-per-tick scheduler, so still one lead in production at a time):
+1. If the level cannot run, record why (inactive level, session budget, step cap, Claude usage limit, office asleep)
+   and say it once in chat and on the board, with how to resume. The room now ticks the plugin even when it cannot
+   run, so it can report this; the plugin still makes no calls then.
+2. Count completions; stop at the target. Stop at the usage limit. When search/examined limits are used up, finish the
+   leads already in the pipeline, then stop and report honestly ("2 of 3: here is why") with a Continue option.
+3. Otherwise run the next pipeline step (unchanged stages and guardrails). When nothing is queued, nothing is in
+   production and fewer candidates are in progress than still needed, plan the next search with one cheap call
+   (haiku) from your focus and a list of customer-facing categories, never repeating an earlier search (deterministic
+   fallback if the call fails or repeats). B2B/industrial categories are filtered out at intake; dedupe stays by name,
+   phone and website domain.
+
+**Starting.** (a) Goal control on the lead board (target, focus, Start/Stop/Continue). (b) A Task Board request or
+chat message such as "find leads until 3 pipelines are completed". Only the room's handlers for YOUR messages call
+the plugin's `startGoalFromUser`; agents, web pages and leads cannot reach it. The request is parsed by code (number +
+optional "focus on ..."), never by a model, so injected instructions in the request change nothing (limits come from
+config). Mr Lee announces the goal; a Task Board task stays open with live progress and completes with the report. If
+the web level is not active, the request is answered with how to switch instead of becoming an agent task. Agents on
+the level get a capability note (`workflow.agentNote`) so they never claim to be blocked.
+
+**Token care.** Cheapest tiers for finding, qualifying, planning and checking; candidates gathered only as needed;
+per-goal usage shown; at start, if the estimate exceeds the remaining session budget you are told (it is never raised
+automatically).
+
+**Retry fix.** Retrying a lead whose site could not be loaded clears the failed audit and re-runs it; a guard gives any
+qualified/audited lead without a priority a priority or a skip reason, so no lead can sit without a next step.
