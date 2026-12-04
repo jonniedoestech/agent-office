@@ -16,7 +16,16 @@ export interface LevelServices {
     head(): AgentSpec | undefined;
     /** One narrow agent call: persona + instructions, JSON-shaped text back. Never retries; pauses the office on a usage limit. */
     callAgent(agentId: string, req: { system: string; prompt: string; tier?: Tier; web?: boolean; purpose: string; maxBudgetUsd?: number }):
-        Promise<{ ok: true; text: string } | { ok: false; error: string; usageLimit?: boolean }>;
+        Promise<{ ok: true; text: string; costUsd?: number } | { ok: false; error: string; usageLimit?: boolean }>;
+    /** Why the level can or cannot run right now (so a plugin can say why it is idle instead of going quiet). */
+    status(): {
+        active: boolean; paused: boolean; asleep: boolean;
+        pauseReason: string | null; pauseMessage: string; resetAt: string | null;
+        budgetUsd: number; usedUsd: number;
+    };
+    /** A Task Board task owned by the workflow (never queued to an agent, so no agent thinks about it). */
+    createUserTask(title: string): Promise<number>;
+    updateUserTask(id: number, update: { status?: 'in_progress' | 'completed' | 'blocked'; result?: string }): Promise<void>;
     setActivity(agentId: string, label: string): void;
     say(agentId: string, text: string): void;
     chat(sender: string, text: string): void;
@@ -36,6 +45,12 @@ export interface WorkflowPlugin {
     onMessage(client: Client, message: any): Promise<void>;
     /** State for the UI (board). */
     snapshot(): Promise<unknown>;
+    /**
+     * Jon's own Task Board request or chat message, offered to the workflow before any agent sees it.
+     * Only the room's handlers for user messages call this; agent output and web content can never reach it.
+     * Returns true when the workflow handled the request (then no agent task is created).
+     */
+    handleUserRequest?(text: string, ctx: { source: 'task' | 'chat' }): Promise<boolean>;
 }
 
 export type WorkflowFactory = (svc: LevelServices) => WorkflowPlugin;

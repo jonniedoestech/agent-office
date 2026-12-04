@@ -13,6 +13,7 @@ import { runFileTool, toolsFor } from '../files/fileTools';
 import { LevelDef, DEFAULT_LEVEL_ID, loadLevels, applyLevel, initActiveLevel, getActiveLevelId, setActiveLevelId, levelDbPath } from '../levels/registry';
 import { WorkflowPlugin, LevelServices } from '../levels/workflows/types';
 import { createWorkflow } from '../levels/workflows';
+import { parseGoalRequest, parseGoalCommand } from '../levels/web/goal';
 import { extractText as extractDocText } from '../docs';
 import { TaskBrief, renderBrief, sanitizeFileName, taskFolderName, slugify, resolveInside, writeDeliverables, listOutputFiles, resolveOpenTarget, openPath, isSafeToOpen, README_NAME } from '../outputs';
 import { MemoryStore } from '../memory/MemoryStore';
@@ -225,6 +226,7 @@ export class OfficeRoom extends Room<OfficeState> {
         const open = await this.memoryStore.getOpenTasks();
         await this.memoryStore.setOpenTaskStatus(open.filter(t => t.status === 'paused').map(t => t.id), 'in_progress');
         for (const t of open) {
+            if (t.created_by === 'workflow') continue; // a goal's progress record: the workflow owns it, no agent works on it
             if (t.assigned_to && this.coreAgents.has(t.assigned_to)) this.enqueueTask(t.assigned_to, t.id, t.title);
             if (t.parent_id) this.openChildren.set(t.parent_id, (this.openChildren.get(t.parent_id) || 0) + 1);
         }
@@ -253,9 +255,10 @@ export class OfficeRoom extends Room<OfficeState> {
             console.log(`Command from ${client.sessionId}:`, message);
         });
 
-        this.onMessage('chat', (client, message) => {
+        this.onMessage('chat', async (client, message) => {
             const text = String(message?.text || '').slice(0, 1000);
             this.broadcast('chat', { sender: 'User', text });
+            if (await this.offerUserRequest(text, 'chat')) return;
             // "@Name message" talks to an agent directly (names may contain spaces, e.g. "@Mr Lee").
             const lower = text.toLowerCase();
             for (const spec of this.agentSpecs.values()) {
@@ -287,6 +290,7 @@ export class OfficeRoom extends Room<OfficeState> {
         this.onMessage('assign-task', async (client, message) => {
             const title = String(message?.title || '').trim().slice(0, 2000);
             if (!title) return;
+            if (await this.offerUserRequest(title, 'task')) return; // e.g. "find leads until 3 pipelines are completed"
             const requestedAgent = message?.agentId && this.coreAgents.has(message.agentId) ? String(message.agentId) : null;
             const requestedTier = isTier(message?.tier) ? message.tier : null;
             const grants = { allow_edits: message?.allowEdits ? 1 : 0, allow_deletes: message?.allowDeletes ? 1 : 0 };
@@ -561,6 +565,28 @@ export class OfficeRoom extends Room<OfficeState> {
         this.refreshPrompts();
     }
 
+    /**
+     * Jon's own Task Board request or chat message, offered to the level workflow before any agent sees it.
+     * Called ONLY from the 'chat' and 'assign-task' handlers (UI clients); agents and web content cannot reach it.
+     */
+    private async offerUserRequest(text: string, source: 'task' | 'chat'): Promise<boolean> {
+        if (this.workflow?.handleUserRequest) {
+            try { return await this.workflow.handleUserRequest(text, { source }); }
+            catch (e: any) { console.error(`[Workflow] request failed: ${e?.message || e}`); return false; }
+        }
+        // A lead-goal request on a level without the pipeline: say where it runs instead of making it an agent task.
+        if (parseGoalRequest(text) || parseGoalCommand(text)) {
+            const web = this.levels.find(l => (l.workflow as any)?.type === 'web-leads');
+            if (web) {
+                const head = this.headId();
+                this.broadcast('chat', { sender: head ? this.agentSpecs.get(head)?.name || 'Mr Lee' : 'Mr Lee',
+                    text: `The lead pipeline runs on the ${web.name} level, and you are on the ${this.level.name} level. Switch to ${web.name} with the level switcher at the top of the screen, then ask again (or use the Goal control on its lead board).` });
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ─── LEVEL SERVICES (what a workflow plugin may use; everything still goes through the room's guards) ───
 
     private levelServices(): LevelServices {
@@ -572,6 +598,24 @@ export class OfficeRoom extends Room<OfficeState> {
             agents: () => [...this.agentSpecs.values()],
             head: () => [...this.agentSpecs.values()].find(s => s.head),
             callAgent: (agentId, req) => this.callAgentForWorkflow(agentId, req),
+            status: () => ({
+                active: this.isActiveLevel(), paused: this.paused, asleep: this.officeAsleep,
+                pauseReason: this.pauseInfo.reason, pauseMessage: this.pauseInfo.message, resetAt: this.pauseInfo.resetAt,
+                budgetUsd: this.cfg.limits.sessionBudgetUsd, usedUsd: this.usage.costUsd,
+            }),
+            createUserTask: async (title) => {
+                const head = this.headId() || null;
+                const id = await this.memoryStore.createTask(title, head, 'haiku', 'workflow', { status: 'in_progress' });
+                this.broadcast('task-update', { id, agentId: head, agentName: head ? this.agentSpecs.get(head)?.name : '', task: title, status: 'in_progress', tier: 'haiku', createdBy: 'workflow' });
+                return id;
+            },
+            updateUserTask: async (id, u) => {
+                const task = await this.memoryStore.getTask(id);
+                if (!task || task.created_by !== 'workflow') return; // only its own progress records
+                if (u.status === 'completed' || u.status === 'blocked') await this.memoryStore.finishTask(id, u.status, u.result || '');
+                else await this.memoryStore.updateTask(id, { status: 'in_progress', ...(u.result !== undefined ? { result: u.result } : {}) });
+                this.broadcast('task-update', { id, agentId: task.assigned_to, task: task.title, status: u.status || 'in_progress', result: u.result });
+            },
             setActivity: (agentId, label) => this.setActivity(agentId, label),
             say: (agentId, text) => { const st = this.state.agents.get(agentId); if (st) st.thought = text.slice(0, 160); },
             chat: (sender, text) => this.broadcast('chat', { sender, text }),
@@ -590,13 +634,17 @@ export class OfficeRoom extends Room<OfficeState> {
 
     /** One narrow, structured call for a workflow step. Same caps, budget, usage records and usage-limit pause as tasks. */
     private async callAgentForWorkflow(agentId: string, req: { system: string; prompt: string; tier?: Tier; web?: boolean; purpose: string; maxBudgetUsd?: number }):
-        Promise<{ ok: true; text: string } | { ok: false; error: string; usageLimit?: boolean }> {
+        Promise<{ ok: true; text: string; costUsd?: number } | { ok: false; error: string; usageLimit?: boolean }> {
         if (!this.isActiveLevel() || this.paused || this.officeAsleep) return { ok: false, error: 'level not active or office paused' };
         const spec = this.agentSpecs.get(agentId);
         if (!spec) return { ok: false, error: `no agent ${agentId} on this level` };
         const L = this.cfg.limits;
         if (this.usage.costUsd >= L.sessionBudgetUsd) { this.setPaused('budget', `Session budget $${L.sessionBudgetUsd} reached. Office paused.`); return { ok: false, error: 'session budget reached' }; }
-        if ((this.steps.get(agentId) || 0) >= this.stepCap(agentId)) return { ok: false, error: `${spec.name} hit the step cap` };
+        if ((this.steps.get(agentId) || 0) >= this.stepCap(agentId)) {
+            // Pause visibly (banner + Resume) instead of refusing quietly on every tick.
+            this.setPaused('steps', `${spec.name} reached the step cap (${this.stepCap(agentId)}) for this session. Office paused.`);
+            return { ok: false, error: `${spec.name} hit the step cap` };
+        }
         const tier: Tier = req.tier || spec.tier;
         const model = this.cfg.models[tier];
         const st = this.state.agents.get(agentId);
@@ -614,7 +662,7 @@ export class OfficeRoom extends Room<OfficeState> {
             this.recordUsage(spec.name, req.purpose, tier, { model: res.model || model, costUsd: res.costUsd || 0, inTok: res.usage.prompt, outTok: res.usage.completion, toolTurns: res.toolTurns });
             this.countStep(agentId);
             this.broadcastUsage();
-            return { ok: true, text: res.content };
+            return { ok: true, text: res.content, costUsd: res.costUsd || 0 };
         } catch (e: any) {
             if (e?.kind === 'usage_limit') { this.pauseForUsageLimit(e); return { ok: false, error: 'usage limit', usageLimit: true }; }
             return { ok: false, error: String(e?.message || e).slice(0, 300) };
@@ -677,6 +725,8 @@ export class OfficeRoom extends Room<OfficeState> {
     private systemPromptFor(spec: AgentSpec): string {
         const parts = [spec.brief];
         if (this.levelId !== DEFAULT_LEVEL_ID) parts.push(`You work on the ${this.level.name} level. Its goal: ${this.level.goal}`);
+        const note = (this.level.workflow as any)?.agentNote;
+        if (note) parts.push(String(note));
         if (spec.head) parts.push('You are the head of the whole office: you oversee everyone and can assign work to any teammate.');
         const boss = spec.reportsTo ? this.agentSpecs.get(spec.reportsTo)?.name : undefined;
         if (boss) parts.push(`You report to ${boss}.`);
@@ -1960,7 +2010,7 @@ export class OfficeRoom extends Room<OfficeState> {
         // ─── LEVEL WORKFLOW (every 2 s, one step at a time, active level only) ───
         if (this.workflow && ++this.workflowTick >= 20) {
             this.workflowTick = 0;
-            if (!this.workflowBusy && this.isActiveLevel() && !this.paused && !this.officeAsleep) {
+            if (!this.workflowBusy) { // the plugin checks canRun() itself and only reports why it waits when it cannot run
                 this.workflowBusy = true;
                 this.workflow.tick().catch(e => console.error(`[Workflow] ${e?.message || e}`)).finally(() => { this.workflowBusy = false; });
             }
