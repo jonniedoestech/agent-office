@@ -77,7 +77,9 @@ export function validateCandidate(raw: any): { ok: true; lead: LeadCandidate } |
 
 /** Same business? (name, phone or website domain) */
 export function leadKey(l: { name: string; phone?: string; website?: string }): string[] {
-    const keys = [`n:${l.name.toLowerCase().replace(/[^a-z0-9]/g, '')}`];
+    // Same business written differently ("Bloom & Co" / "BLOOM AND CO." / "Bloom & Co Pte Ltd") gets the same name key.
+    const name = l.name.toLowerCase().replace(/&/g, ' and ').replace(/\b(pte|ltd|llp|private|limited|singapore|sg)\b/g, ' ');
+    const keys = [`n:${name.replace(/[^a-z0-9]/g, '')}`];
     if (l.phone) keys.push(`p:${l.phone}`);
     if (l.website) { try { keys.push(`w:${new URL(l.website).hostname.replace(/^www\./, '')}`); } catch { /* ignore */ } }
     return keys;
