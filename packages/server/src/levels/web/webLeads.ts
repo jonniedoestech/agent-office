@@ -484,7 +484,7 @@ ${l.evidence.map(e => `- ${e.fact} (${e.source})`).join('\n')}
     const setNow = async (text: string) => {
         if (!goalRunning()) return;
         if (goalCache!.pause?.reason === 'waiting') await clearPause();
-        if (goalCache!.now !== text) { await withGoal(g => { g.now = text; }); await sync(); }
+        if (goalCache!.now !== text) { await withGoal(g => { g.now = text; }); await progressTask(); await sync(); } // live progress on the Task Board too
     };
 
     /** Count newly completed pipelines and stop at the target or the goal's usage cap. Returns true when the goal ended. */
