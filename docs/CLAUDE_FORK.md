@@ -138,3 +138,18 @@ Using the UI:
 - Viral/chaos/relationship/highlight/recap/layout-editor panels are hidden from the UI. Server code is kept, no LLM use.
 - Streaming responses, per-agent model display in Agent Pulse, Docker files (still reference the old setup),
   the `packages/cli` scaffold (still defaults to `ollama`), the upstream README body.
+
+## Lead goals on the Web Page Development level
+- **Start**: on the lead board, enter how many completed pipelines you want (and optionally a focus such as
+  "florists in Joo Chiat") and press Start. Or ask on the Task Board / in chat: "find leads until 3 pipelines are
+  completed" (add "focus on ..." if you like). Mr Lee confirms in chat; a Task Board entry shows live progress.
+- **Successful pipeline**: Mr Lee approved the concept preview and an email draft or call task is ready for you.
+  Skipped, errored, needs-changes and "no contact found" leads never count.
+- **Watch**: the Goal box shows "N of M completed", what it is doing now, searches, leads examined and estimated
+  usage; chat gets a short message at each milestone. If it pauses (level not active, session budget, step cap,
+  Claude usage limit, nothing to do) it says why and how to continue, and continues where it stopped.
+- **Stop**: press Stop (or ask "stop the lead goal"). It also stops by itself at the target or at its limits
+  (`workflow.goal.limits` in `config/levels/web.json`); then it writes a report (`outputs/web/goals/`) listing
+  what completed and where, what was skipped and why, and what is left for you. Press Continue to keep going.
+- Nothing is ever sent, published or dialled. Searches are planned automatically (one cheap call each) from your
+  focus and customer-facing categories, never repeated; B2B/industrial firms and already-known businesses are skipped.
