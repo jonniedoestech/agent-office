@@ -27,6 +27,13 @@ export interface CompletionRequest {
     allowedMcpTools?: string[];
 }
 
+/** Claude's usage windows as reported with a call (utilization 0..1 of the whole account, reset as epoch ms). */
+export interface RateLimitReading {
+    at: number;
+    fiveHour?: { util: number; resetsAt: number | null };
+    sevenDay?: { util: number; resetsAt: number | null };
+}
+
 /** Thrown when the provider reports the subscription/usage limit is reached. Never retry automatically. */
 export class UsageLimitError extends Error {
     readonly kind = 'usage_limit';

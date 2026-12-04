@@ -2,7 +2,32 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { InferenceAdapter, CompletionRequest, CompletionResponse, UsageLimitError } from '@agent-office/core';
+import { InferenceAdapter, CompletionRequest, CompletionResponse, UsageLimitError, RateLimitReading } from '@agent-office/core';
+
+/** Claude's window readings from a rate_limit_event line (stream-json). */
+export function parseRateLimit(ev: any, at: number): RateLimitReading | null {
+    const w = ev?.rate_limit_info?.unifiedWindows;
+    if (!w) return null;
+    const win = (x: any) => (x && Number.isFinite(Number(x.utilization))
+        ? { util: Number(x.utilization), resetsAt: Number.isFinite(Number(x.resetsAt)) ? Number(x.resetsAt) * 1000 : null } : undefined);
+    const r: RateLimitReading = { at, fiveHour: win(w.five_hour), sevenDay: win(w.seven_day) };
+    return r.fiveHour || r.sevenDay ? r : null;
+}
+
+/** stream-json output: the final result line, plus the last usage-window reading. Plain JSON output still works. */
+export function parseCliOutput(raw: string, at: number): { result: any | null; rateLimit: RateLimitReading | null } {
+    let result: any = null, rateLimit: RateLimitReading | null = null;
+    for (const line of raw.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t.startsWith('{')) continue;
+        let ev: any;
+        try { ev = JSON.parse(t); } catch { continue; }
+        if (ev?.type === 'rate_limit_event') rateLimit = parseRateLimit(ev, at) || rateLimit;
+        else if (ev?.type === 'result' || ('result' in (ev || {}) && 'is_error' in (ev || {}))) result = ev;
+    }
+    if (!result) { try { const whole = JSON.parse(raw); if (whole && typeof whole === 'object' && !Array.isArray(whole)) result = whole; } catch { /* not JSON */ } }
+    return { result, rateLimit };
+}
 
 /** Patterns the CLI uses when the claude.ai subscription limit is hit (not the per-call --max-budget-usd cap). */
 const USAGE_LIMIT_RE = /usage limit|hit your limit|limit reached|limit will reset|rate[_ ]?limit|too many requests|\b429\b/i;
@@ -28,6 +53,8 @@ export interface ClaudeCliOptions {
     timeoutMs?: number;
     /** Passed to --max-budget-usd on every call (hard per-call cap). */
     maxBudgetUsdPerCall?: number;
+    /** Called with Claude's usage-window reading after each call that reports one (for the pace controller). */
+    onRateLimit?: (r: RateLimitReading) => void;
     /** Extra args placed before the CLI flags (e.g. a script path when bin is node). Default none. */
     binArgs?: string[];
 }
@@ -48,6 +75,7 @@ export class ClaudeCliAdapter implements InferenceAdapter {
     private readonly timeoutMs: number;
     private readonly maxBudget: number;
     private readonly binArgs: string[];
+    private readonly onRateLimit?: (r: RateLimitReading) => void;
     /**
      * Dev toggle "Simulate Out of Credits": every call fails exactly like a real subscription limit,
      * but no claude process is started, so testing the sleep flow costs nothing.
@@ -60,6 +88,7 @@ export class ClaudeCliAdapter implements InferenceAdapter {
         this.timeoutMs = opts.timeoutMs ?? 120_000;
         this.maxBudget = opts.maxBudgetUsdPerCall ?? 0.5;
         this.binArgs = opts.binArgs || [];
+        this.onRateLimit = opts.onRateLimit;
     }
 
     static cleanEnv(src: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -112,7 +141,7 @@ export class ClaudeCliAdapter implements InferenceAdapter {
             ...this.binArgs,
             '-p',
             '--model', request.model,
-            '--output-format', 'json',
+            '--output-format', 'stream-json', '--verbose',
             '--system-prompt', system || 'You are a helpful assistant.',
             '--tools', tools,
             ...(allowed.length ? ['--allowedTools', allowed.join(',')] : []),
@@ -128,13 +157,13 @@ export class ClaudeCliAdapter implements InferenceAdapter {
         const start = Date.now();
         try {
             const raw = await this.run(args, stdin, request.timeoutMs);
-            let json: any;
-            try {
-                json = JSON.parse(raw);
-            } catch {
+            const parsed = parseCliOutput(raw, Date.now());
+            if (parsed.rateLimit && this.onRateLimit) { try { this.onRateLimit(parsed.rateLimit); } catch { /* never break a call */ } }
+            const json: any = parsed.result;
+            if (!json) {
                 const limit = classifyCliError({ result: raw });
                 if (limit) throw limit;
-                throw new Error(`claude CLI returned non-JSON output: ${raw.slice(0, 200)}`);
+                throw new Error(`claude CLI returned no result: ${raw.slice(0, 200)}`);
             }
             if (json.is_error) {
                 const limit = classifyCliError(json);
