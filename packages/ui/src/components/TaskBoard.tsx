@@ -296,7 +296,8 @@ export function TaskBoard() {
                 {[...tasks].sort((a, b) => Number(b.status === 'awaiting_clarification') - Number(a.status === 'awaiting_clarification')).map(task => {
                     const badge = shortModel(task.model) || task.tier;
                     const isOpen = !!expanded[task.id];
-                    const hasResult = task.status === 'completed' && !!task.result;
+                    const hasResult = (task.status === 'completed' || task.status === 'blocked') && !!task.result;
+                    const liveLine = task.status === 'in_progress' && !!task.result;
                     return (
                         <div key={task.id} style={{
                             padding: '6px 8px', marginBottom: 4, borderRadius: 6,
@@ -357,6 +358,11 @@ export function TaskBoard() {
                                             </button>
                                         </span>
                                     )}
+                                </div>
+                            )}
+                            {liveLine && (
+                                <div title={task.result} style={{ fontSize: '10px', color: '#999', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                    {task.result}
                                 </div>
                             )}
                             {task.status === 'awaiting_clarification' && task.questions && <ClarifyCard key={`c${task.id}`} task={task} />}

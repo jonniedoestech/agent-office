@@ -12,9 +12,19 @@ interface Lead {
 }
 interface CallTask { id: string | number; lead_id: string; name: string; status: 'open' | 'done'; phone?: string; file?: string; summary?: string; created_at?: number | string }
 interface Sender { name: string; email: string; phone: string; business: string }
+interface GoalLimits { maxSearches: number; maxLeadsExamined: number; maxFixRounds: number; maxUsd: number }
+interface Goal {
+    id: number; status: 'running' | 'done' | 'limit' | 'stopped'; target: number; focus: string;
+    completed: number; completedIds: number[]; examined: number; searches: string[]; usageUsd: number; calls: number;
+    limits: GoalLimits; now: string; pause: null | { reason: string; message: string };
+    endReason: string | null; reportFile: string | null; startedAt: string; endedAt: string | null;
+    inProgress: Array<{ id: number; name: string; stage: string }>; estimateUsd: number;
+}
+interface GoalDefaults { limits: GoalLimits; maxTarget: number; usdPerCompleted: number }
 interface Snapshot {
     running: boolean; queue: string[]; designBrief: boolean; stages: Array<{ id: string; label: string }>;
     sender: Sender; leads: Lead[]; callTasks: CallTask[];
+    goal?: Goal | null; goalDefaults?: GoalDefaults;
 }
 
 const STAGE_COLORS: Record<string, string> = {
@@ -124,6 +134,119 @@ function LeadCard({ lead, stageLabel }: { lead: Lead; stageLabel: string }) {
     );
 }
 
+const GOAL_STATUS: Record<string, { label: string; color: string }> = {
+    running: { label: 'running', color: '#00b894' }, done: { label: 'done', color: '#74b9ff' },
+    stopped: { label: 'stopped', color: '#b2bec3' }, limit: { label: 'stopped at a limit', color: '#fdcb6e' }
+};
+
+function GoalSection({ goal, defaults, labelOf }: { goal: Goal | null | undefined; defaults?: GoalDefaults; labelOf: (id: string) => string }) {
+    const [target, setTarget] = useState(1);
+    const [focus, setFocus] = useState('');
+    const [showForm, setShowForm] = useState(false);
+    const [allSearches, setAllSearches] = useState(false);
+    const maxTarget = defaults?.maxTarget || 10;
+    const lim = defaults?.limits;
+    const box: React.CSSProperties = { marginBottom: 8, padding: 6, borderRadius: 6, border: '1px solid #333' };
+    const running = goal?.status === 'running';
+
+    const start = () => {
+        const n = Math.max(1, Math.min(maxTarget, Math.floor(Number(target)) || 1));
+        send('goal-start', { target: n, focus: focus.trim() });
+        setShowForm(false);
+    };
+
+    const form = (
+        <div>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <label style={{ fontSize: 10, color: '#ccc', display: 'flex', alignItems: 'center', gap: 4 }}>
+                    Completed pipelines
+                    <input
+                        type="number" min={1} max={maxTarget} value={target}
+                        onChange={e => setTarget(Number(e.target.value))}
+                        style={{ ...input, width: 52 }}
+                    />
+                </label>
+                <input
+                    type="text" value={focus} onChange={e => setFocus(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); start(); } }}
+                    placeholder="Focus (optional, e.g. florists in Joo Chiat)" style={{ ...input, flex: 1, minWidth: 120 }}
+                />
+                <button type="button" onClick={start} style={{ ...smallBtn('#6c5ce7', true), padding: '5px 10px', fontSize: 11 }}>Start</button>
+            </div>
+            {defaults && lim && (
+                <div style={{ fontSize: 10, color: '#888', marginTop: 4 }}>
+                    Runs by itself until that many leads are approved by Mr Lee with an outreach draft or call task ready. Limits: {lim.maxSearches} searches, {lim.maxLeadsExamined} leads, ~${lim.maxUsd}. Est. ~${(target * defaults.usdPerCompleted).toFixed(2)}.
+                </div>
+            )}
+        </div>
+    );
+
+    if (!goal || showForm) {
+        return (
+            <div style={box}>
+                <div style={{ fontSize: 11, fontWeight: 'bold', marginBottom: 4 }}>🎯 Goal</div>
+                {form}
+                {goal && <div style={{ marginTop: 4 }}><button type="button" style={smallBtn('#b2bec3')} onClick={() => setShowForm(false)}>Cancel</button></div>}
+            </div>
+        );
+    }
+
+    const st = GOAL_STATUS[goal.status] || { label: goal.status, color: '#b2bec3' };
+    const pctDone = goal.target > 0 ? Math.min(100, Math.round((goal.completed / goal.target) * 100)) : 0;
+    const searches = goal.searches || [];
+    const shown = allSearches || searches.length <= 4 ? searches : searches.slice(0, 4);
+    return (
+        <div style={box}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span style={{ fontSize: 11, fontWeight: 'bold' }}>🎯 Goal #{goal.id}: {goal.completed} of {goal.target} completed</span>
+                <span style={{ marginLeft: 'auto', padding: '0 7px', borderRadius: 8, fontSize: 9, background: `${st.color}33`, color: st.color }}>{st.label}</span>
+            </div>
+            <div style={{ height: 5, borderRadius: 3, background: 'rgba(255,255,255,0.1)', margin: '5px 0', overflow: 'hidden' }}>
+                <div style={{ width: `${pctDone}%`, height: '100%', background: '#00b894' }} />
+            </div>
+            {goal.focus && <div style={{ fontSize: 10, color: '#aaa' }}>Focus: {goal.focus}</div>}
+            {running && goal.now && <div style={{ fontSize: 10, color: '#dfe6e9', marginTop: 2 }}>Now: {goal.now}</div>}
+            <div style={{ fontSize: 10, color: '#999', marginTop: 2 }}>
+                Searches: {searches.length}/{goal.limits.maxSearches} · Leads examined: {goal.examined}/{goal.limits.maxLeadsExamined} · Est. usage: ${goal.usageUsd.toFixed(2)} of ${goal.limits.maxUsd} ({goal.calls} calls)
+            </div>
+            {goal.pause && (
+                <div style={{ padding: '4px 8px', marginTop: 5, borderRadius: 5, fontSize: 11, color: '#fdcb6e', background: 'rgba(253,203,110,0.15)', border: '1px solid rgba(253,203,110,0.5)' }}>
+                    Paused: {goal.pause.message}
+                </div>
+            )}
+            {goal.status !== 'running' && goal.endReason && <div style={{ fontSize: 10, color: '#b2bec3', marginTop: 4 }}>{goal.endReason}</div>}
+            {goal.inProgress && goal.inProgress.length > 0 && (
+                <div style={{ marginTop: 4 }}>
+                    {goal.inProgress.slice(0, 5).map(l => (
+                        <div key={l.id} style={{ fontSize: 10, color: '#ccc', display: 'flex', gap: 6 }}>
+                            <span>{l.name}</span>
+                            <span style={{ marginLeft: 'auto', color: STAGE_COLORS[l.stage] || '#b2bec3' }}>{labelOf(l.stage)}</span>
+                        </div>
+                    ))}
+                </div>
+            )}
+            {searches.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3, marginTop: 4, alignItems: 'center' }}>
+                    {shown.map((q, i) => (
+                        <span key={i} style={{ padding: '0 6px', borderRadius: 8, fontSize: 9, background: 'rgba(255,255,255,0.08)', color: '#bbb' }}>{q}</span>
+                    ))}
+                    {searches.length > 4 && (
+                        <button type="button" onClick={() => setAllSearches(v => !v)} style={{ background: 'none', border: 'none', color: '#a29bfe', fontSize: 9, cursor: 'pointer', padding: 0 }}>
+                            {allSearches ? 'less' : `+${searches.length - 4} more`}
+                        </button>
+                    )}
+                </div>
+            )}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                {running && <button type="button" style={smallBtn('#e17055', true)} onClick={() => send('goal-stop')}>Stop</button>}
+                {(goal.status === 'limit' || goal.status === 'stopped') && <button type="button" style={smallBtn('#00b894', true)} onClick={() => send('goal-continue')}>Continue</button>}
+                {goal.reportFile && <button type="button" style={smallBtn('#74b9ff')} onClick={() => send('goal-report')}>Open report</button>}
+                {!running && <button type="button" style={smallBtn('#6c5ce7')} onClick={() => setShowForm(true)}>New goal</button>}
+            </div>
+        </div>
+    );
+}
+
 export function LeadBoard() {
     const [snap, setSnap] = useState<Snapshot | null>(null);
     const [levelName, setLevelName] = useState<string>(() => getCurrentLevel()?.name || '');
@@ -216,6 +339,7 @@ export function LeadBoard() {
                     >{snap.running ? '⏸ Stop' : '▶ Run pipeline'}</button>
                     {snap.queue.length > 0 && <span style={{ fontSize: 10, color: '#aaa' }}>Queue: {snap.queue.join(', ')}</span>}
                 </div>
+                <GoalSection goal={snap.goal} defaults={snap.goalDefaults} labelOf={labelOf} />
                 <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
                     <input
                         type="text" value={query} onChange={e => setQuery(e.target.value)}
