@@ -156,6 +156,9 @@ export class OfficeRoom extends Room<OfficeState> {
     private noteUpkeepBusy = false;
     private lastBeat: Map<string, number> = new Map();
     private lastInitiative: Map<string, number> = new Map();
+    /** Office-wide: one initiative call at a time, spread out (the budget check only sees calls that have finished). */
+    private initiativeInFlight = false;
+    private lastOfficeInitiative = 0;
     private liveStats = { beats: 0, beatsWithCall: 0, initiatives: 0 };
     private lastHoldKey = '';
 
@@ -1725,9 +1728,11 @@ export class OfficeRoom extends Room<OfficeState> {
             if (agent.inbox.length || this.taskQueues.get(id)?.length) { this.maybeThink(id); continue; }
             // Otherwise, rarely and only with budget: one tiny initiative call on the cheapest tier.
             if (now - (this.lastInitiative.get(id) || 0) < cfg.initiativeEveryMs) continue;
+            if (this.initiativeInFlight || now - this.lastOfficeInitiative < Math.max(60_000, cfg.initiativeEveryMs / Math.max(1, this.coreAgents.size))) continue;
             if (this.thinkingLocks.get(id) || (this.sleepPhase.get(id) || 'ACTIVE') !== 'ACTIVE' || this.activities.has(id)) continue;
             if (!usage.decide('initiative').allow) continue;
             this.lastInitiative.set(id, now);
+            this.lastOfficeInitiative = now;
             void this.initiative(id);
         }
     }
@@ -1737,6 +1742,7 @@ export class OfficeRoom extends Room<OfficeState> {
         const st = this.state.agents.get(id);
         if (!spec) return;
         this.thinkingLocks.set(id, true);
+        this.initiativeInFlight = true;
         try {
             const last = (await this.memoryStore.loadRecentMemories(id, 1))[0]?.content.slice(0, 100) || 'nothing yet';
             const team = [...this.agentSpecs.values()].filter(s => s.id !== id).map(s => s.name).slice(0, 6).join(', ');
@@ -1766,6 +1772,7 @@ export class OfficeRoom extends Room<OfficeState> {
             if (e?.kind === 'usage_limit') this.pauseForUsageLimit(e);
             else console.error(`[Live] initiative failed for ${id}: ${e?.message}`);
         } finally {
+            this.initiativeInFlight = false;
             this.thinkingLocks.set(id, false);
         }
     }
